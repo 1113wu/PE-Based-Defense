@@ -146,9 +146,15 @@ nodes contributing zero.
 
 * Cora, CiteSeer, PubMed, Actor, Texas, Wisconsin and Cornell use the Geom-GCN splits, loaded through
   PyTorch Geometric (WebKB splits are validated, with the official NPZ files as a fallback).
-* Chameleon-Filtered and Squirrel-Filtered are the filtered versions of Platonov et al., with their
-  ten public splits. Put `chameleon_filtered.npz` / `squirrel_filtered.npz` under
-  `yandex_heterophilous_data/` (not redistributed here).
+* **Chameleon-Filtered and Squirrel-Filtered** are provided by Platonov et al. (ICLR 2023). Download the
+  undirected versions (`chameleon_filtered.npz` and `squirrel_filtered.npz`) from the official repository
+  [yandex-research/heterophilous-graphs](https://github.com/yandex-research/heterophilous-graphs/tree/main/data)
+  and place both files in the `yandex_heterophilous_data/` directory, alongside the training script.
+  Do not use the files with the `_directed.npz` suffix.
+  Our code uses the ten predefined train/validation/test splits provided with these datasets. It removes
+  self-loops and converts the graphs to undirected graphs, consistent with the preprocessing described
+  in the paper.
+  The dataset files are not redistributed in this repository.
 * All models use the same splits. Self-loops are removed and every graph is made undirected before
   any positional encoding is computed; node features are used without additional normalisation.
 
