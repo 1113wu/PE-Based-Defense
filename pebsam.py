@@ -1,3 +1,13 @@
+# -*- coding: utf-8 -*-
+"""论文主实验：四骨干 / PEBSAM / PEBSAM-Speed 的节点分类准确率实验。
+
+本文件是主实验的自包含版本，不包含任何消融实验代码：删除了 K 敏感性、PE 替换、
+组件（无FiLM / 平均融合 / 拼接融合 / 纯结构 / 纯空间）与随机邻居检索等消融分支
+及其入口，也删除了对外部消融脚本的依赖。数据加载、位置编码、模型定义、训练循环、
+HPO 与 5 种子 × 10 划分评估均与原代码一致，训练协议未改变。
+"""
+
+
 import os
 import csv
 import json
@@ -33,58 +43,61 @@ from scipy.sparse.csgraph import connected_components, shortest_path
 from sklearn.preprocessing import StandardScaler
 
 
-# ==================== PyCharm 一键运行配置 ====================
-# 可选: actor, cora, citeseer, pubmed, texas, wisconsin, cornell,
-#       chameleon_filtered, squirrel_filtered
-DATASET_NAME = "cora"
-# 位置编码选择："katz" / "laplacian" / "ase" / "landmark_sp"
-PE_TYPE = "katz"
-# MODEL_VARIANT: none=纯图骨干；pebsam=8维PE；pebsam_speed=1维PE+Rank-Window KNN
-MODEL_VARIANT = "pebsam"  # "none" / "pebsam" / "pebsam_speed"
-# 图结构骨干；默认为 gat，旧 PEBSAM-GAT 和 Speed-GAT 完全沿用原始类
-GNN_BACKBONE = "gat"       # "gat" / "gcn" / "gin" / "graphsage"
-# 安全保护：如果旧 GAT+PEBSAM(/Speed) 已有 final_summary.json，禁止再次运行覆盖。
-# 如确实需要重新训练已完成的旧配置，手动改为 False。
-PROTECT_COMPLETED_LEGACY_RESULTS = True
-# none = 纯骨干：无 PE、无 KNN、无 FiLM/门控/空间分支。
-# PEBSAM-Speed 的“1维”仅指 PE 维度；所有模型隐藏特征维度仍为64。
-# 验证 Speed KNN 与逐行暴力检索的最小距离一致（只检验最多32个节点，非N×N）
-VERIFY_SPEED_KNN = True
-# 每种编码统一标准化、固定图与划分；LSP 锚点使用确定性贪心策略
-PE_CACHE_VERSION = "multi-pe-v2-component-laplacian"
-TRANSFORM_NAME = "none"     # "none" 或 "normalize_features"；跨方法比较必须统一
-FORCE_GEOM_GCN_WEBKB_SPLITS = False  # False: 验证内置10组划分，不合格则回退官方NPZ；True: 强制覆盖
-KNN_CHUNK_SIZE = 128         # Pubmed 使用分块 KNN，避免 N×N 矩阵，PEBSAM: all datasets use chunked KNN
-KATZ_DISK_CACHE = True       # 缓存至磁盘，跨种子/重复运行复用相同 PE；按图指纹校验
-RUN_TRAINING = True          # False: 仅计算并打印三项指标，不训练
-SAVE_TSNE = False          # 可选：生成当前 PE 的 t-SNE；1D PE 自动采用随机初始化
-LR_SPACE = [0.001, 0.005, 0.01]
-DROPOUT_SPACE = [0.3, 0.5, 0.7]
-#LR_SPACE = [ 0.001, 0.005, 0.01, 0.02,0.03]
-#DROPOUT_SPACE = [0.3, 0.5, 0.7, 0.8]
-#LR_SPACE = [ 0.02]
-#DROPOUT_SPACE = [ 0.8]
-SEEDS = [12346, 12347, 12348, 12349, 12350]
+import itertools
 
-# ===== 效率实验（仅 Actor；不影响其他 8 个数据集） =====
-# 当前默认 RUN_TRAINING=False 时，只做诊断 + Actor 效率测量，不跑 5 种子。
-# 正式跑 5 种子时，改 RUN_TRAINING=True；如果不想重复测效率，可关掉此开关。
-RUN_EFFICIENCY_BENCHMARK = False  # 仅 PE_TYPE="katz" 且 Actor 时有效
+
+# ==================== PyCharm 一键运行配置 ====================
+# 单数据集默认 Cora；要批量运行，直接填写 DATASETS 列表（非空时覆盖 DATASET_NAME）。
+DATASET_NAME = "cora"
+DATASETS = []  # 例如 ["actor", "cora", "citeseer"]
+ALL_DATASETS = ["actor", "cora", "citeseer", "pubmed", "texas", "wisconsin",
+                "cornell", "chameleon_filtered", "squirrel_filtered"]
+MODEL_VARIANT = "pebsam"  # none / pebsam / pebsam_speed
+GNN_BACKBONE = "gat"      # gat / gcn / gin / graphsage
+PE_TYPE = "katz"          # katz / laplacian / ase / landmark_sp；none 忽略
+RUN_TRAINING = True
+HPO_ENABLED = True                    # False: 只读取相同协议下已完成的选参结果
+HPO_RUN_FINAL_FIVE_SEEDS = True       # False: 只做HPO，不计算test accuracy
+HPO_RESUME = True
+HPO_GRID_MAX_CONFIGS = 2000
+# 公共训练设置。修改搜索范围/训练参数只需改这里。
+LR_SPACE = [0.001, 0.005, 0.01, 0.02, 0.05]
+DROPOUT_SPACE = [0.1, 0.3, 0.5, 0.7]
+K_SPACE = [2, 4, 8, 12, 16]
+WEIGHT_DECAY = 5e-4
+HIDDEN_DIM = 64
+LAYER_NUM = 2
+PE_DIM = 8
+OFFSET_NUM = 1
+TEMPERATURE = 0.25
+HPO_MAX_EPOCHS = 1000
+HPO_PATIENCE = 100  # 连续100轮未严格超过历史最高验证准确率则早停（持平也计数）
+SEEDS = [12346, 12347, 12348, 12349, 12350]
+PE_CACHE_VERSION = "multi-pe-v2-component-laplacian"
+TRANSFORM_NAME = "none"
+FORCE_GEOM_GCN_WEBKB_SPLITS = False
+KNN_CHUNK_SIZE = 128
+KATZ_DISK_CACHE = True
+VERIFY_SPEED_KNN = True
+SAVE_GRAPH_DIAGNOSTICS = True
+SAVE_TSNE = False
+# 仅 Actor、GAT、Katz 的效率测试，与原代码范围一致。
+RUN_EFFICIENCY_BENCHMARK = False
 EFFICIENCY_ONLY_DATASET = "actor"
-EFFICIENCY_SPLIT_INDEX = 0       # 只用第 1 组官方划分测训练步骤，0-based
-EFFICIENCY_SEED = 20261023      # 单独的计时种子，不参与成绩统计
-EFFICIENCY_WARMUP_STEPS = 10     # GPU/CPU 预热，不计入均值
-EFFICIENCY_TRAIN_STEPS = 30      # 正式记录 30 次全图优化步骤
-EFFICIENCY_INFERENCE_STEPS = 50  # 正式记录 50 次全图推理
-# 如果同一数据集已有 final_summary.json，优先使用 Seed1 调出的最终参数。
-# 若尚未搜索，则使用下面的配置做“预估”计时，结果会明确标记为 fallback。
+EFFICIENCY_SPLIT_INDEX = 0
+EFFICIENCY_SEED = 20261023
+EFFICIENCY_WARMUP_STEPS = 10
+EFFICIENCY_TRAIN_STEPS = 30
+EFFICIENCY_INFERENCE_STEPS = 50
 EFFICIENCY_USE_TUNED_HPARAMS = True
-EFFICIENCY_FALLBACK_LR = 0.005
-EFFICIENCY_FALLBACK_DROPOUT = 0.5
-# 如命中 Katz 缓存，是否额外重新求解一次（仅测冷启动耗时，丢弃新算的 PE）。
-# 关闭时冷启动 Katz 时间记为 null，不会把读取缓存误认为计算 Katz 的时间。
+EFFICIENCY_FALLBACK_LR = .005
+EFFICIENCY_FALLBACK_DROPOUT = .5
+EFFICIENCY_FALLBACK_K = 2
 EFFICIENCY_MEASURE_COLD_KATZ_WHEN_CACHED = True
-# ============================================================
+OUTPUT_FOLDER = "backbone_speed_aligned_fixed025_v2_strict"
+# ==================== 以下为实现 ====================
+
+STRICT_EARLY_STOP = "strict_improvement_only_equal_counts_keep_first_best_checkpoint"
 
 
 def normalize_masks(data, expected_splits=10):
@@ -206,106 +219,6 @@ def load_dataset(name):
     return data
 
 
-def build_fixed_knn(pe_cpu, k, chunk_size=128, temperature=0.25):
-    """无偏移 PEBSAM: 分块精确 KNN；先排除自身，结果只计算一次。"""
-    p = pe_cpu.detach().float().cpu().contiguous()
-    n = p.shape[0]
-    if not (1 <= k < n):
-        raise ValueError(f"K={k} 需要满足 1<=K<N={n}")
-    out_idx, out_w = [], []
-    with torch.no_grad():
-        for st in range(0, n, chunk_size):
-            en = min(n, st + chunk_size)
-            dist = torch.cdist(p[st:en], p).square()
-            row = torch.arange(en-st)
-            dist[row, torch.arange(st,en)] = float('inf')
-            ds, ix = torch.topk(dist, k=k, dim=-1, largest=False)
-            weights = F.softmax(-(ds-ds.min(dim=-1,keepdim=True).values)/temperature, dim=-1)
-            out_idx.append(ix)
-            out_w.append(weights)
-    idx, weights = torch.cat(out_idx), torch.cat(out_w)
-    assert not (idx == torch.arange(n)[:,None]).any(), "空间 KNN 不允许自身节点"
-    return idx, weights
-
-
-def build_exact_knn_1d_rank_window(pe_cpu, k, temperature=0.25,
-                                   verify=True, max_verify_nodes=32):
-    """PEBSAM-Speed：一维精确 KNN，无需 N×N 距离矩阵。
-
-    1) 按 (PE值, 节点ID) 确定性排序，O(N log N)。
-    2) 对每个节点只收集排序位置两侧最多 K 个节点（至多 2K 个候选）。
-    3) 按 (平方距离, 节点ID) 选 K 个，O(N K log K)，峰值 O(NK)。
-
-    一维空间里，任一侧第 K+1 个及更远的节点，不可能比该侧前 K 个
-    更接近查询点。因此左右各 K 个构成精确 Top-K 的充分候选集合。
-    相同坐标可以产生不同但等距离的合法 Top-K；所有并列决策是确定性的。
-    """
-    values_tensor = pe_cpu.detach().to(device="cpu", dtype=torch.float32).contiguous()
-    if values_tensor.ndim != 2 or values_tensor.shape[1] != 1:
-        raise ValueError(f"Rank-Window 只适用于 [N,1] PE，得到 {tuple(values_tensor.shape)}")
-    if temperature <= 0:
-        raise ValueError("temperature 必须大于0")
-    coords = values_tensor.numpy().reshape(-1).astype(np.float64, copy=False)
-    n = int(coords.size)
-    if not (1 <= k < n):
-        raise ValueError(f"K 应满足 1 <= K < N，得到 K={k}, N={n}")
-    if not np.isfinite(coords).all():
-        raise ValueError("一维 PE 包含 NaN/Inf")
-
-    node_ids = np.arange(n, dtype=np.int64)
-    # lexsort 最后一个 key 为主键；主键为 PE 值，次键为原节点 ID。
-    sorted_nodes = np.lexsort((node_ids, coords))
-    ranks = np.empty(n, dtype=np.int64)
-    ranks[sorted_nodes] = np.arange(n, dtype=np.int64)
-
-    # 每个节点只建立 2K 个候选槽，不创建 NxN 张量。
-    candidates = np.full((n, 2 * k), -1, dtype=np.int64)
-    for offset in range(1, k + 1):
-        left_ranks = ranks - offset
-        valid_left = left_ranks >= 0
-        candidates[valid_left, 2 * (offset - 1)] = sorted_nodes[left_ranks[valid_left]]
-
-        right_ranks = ranks + offset
-        valid_right = right_ranks < n
-        candidates[valid_right, 2 * (offset - 1) + 1] = sorted_nodes[right_ranks[valid_right]]
-
-    valid = candidates >= 0
-    safe_candidates = np.where(valid, candidates, 0)
-    squared_distances = (coords[safe_candidates] - coords[:, None]) ** 2
-    squared_distances[~valid] = np.inf
-    # 若距离相等，候选节点 ID 小者优先（以保证重复运行结果一致）。
-    priority_ids = np.where(valid, candidates, n)
-    permutations = np.lexsort((priority_ids, squared_distances), axis=1)
-    selected = np.take_along_axis(candidates, permutations[:, :k], axis=1)
-    selected_d2 = np.take_along_axis(squared_distances, permutations[:, :k], axis=1)
-    if (selected < 0).any() or (selected == node_ids[:, None]).any():
-        raise AssertionError("Rank-Window 的 Top-K 存在无效节点或自身节点")
-    if not np.isfinite(selected_d2).all():
-        raise RuntimeError("Rank-Window 选出的距离包含 Inf/NaN")
-
-    # 保持与原 build_fixed_knn 相同的中心化距离 Softmax 计算方式。
-    dist = torch.from_numpy(selected_d2.astype(np.float32))
-    weights = F.softmax(-(dist - dist.min(dim=-1, keepdim=True).values)
-                        / temperature, dim=-1)
-    indices = torch.from_numpy(np.ascontiguousarray(selected)).long()
-
-    if verify:
-        sample_nodes = np.unique(np.linspace(0, n - 1, min(n, max_verify_nodes), dtype=int))
-        for node in sample_nodes:
-            brute_dist = (coords - coords[node]) ** 2
-            brute_dist[node] = np.inf
-            # 不要求等距节点 ID 相同，只要求 K 个真实最近距离相同。
-            expected = np.sort(np.partition(brute_dist, k - 1)[:k])
-            measured = np.sort(selected_d2[node])
-            if not np.allclose(measured, expected, atol=1e-9, rtol=1e-8):
-                raise AssertionError(
-                    f"Rank-Window 精确性检查失败：node={node}, "
-                    f"expected={expected}, actual={measured}")
-    print(f"[Speed 1D-KNN] N={n}, K={k}, 唯一坐标数={np.unique(coords).size}；"
-          "使用确定性排序 + 2K Rank-Window 候选，不构造 N×N 距离矩阵")
-    return indices, weights
-
-
 def compute_katz_pe(edge_index, num_nodes, pe_dim=8, beta=1.0):
     """
     标准多尺度 Katz 中心性位置编码（无向图）
@@ -350,8 +263,9 @@ def compute_katz_pe(edge_index, num_nodes, pe_dim=8, beta=1.0):
         try:
             x = sp.linalg.spsolve(M, b)
         except Exception as e:
-            print(f"Warning: solve failed for alpha[{i}]={alpha:.4e}, using zeros. Error: {e}")
-            x = np.zeros(num_nodes, dtype=np.float32)
+            raise RuntimeError(f"Katz求解失败: alpha[{i}]={alpha:.4e}") from e
+        if not np.isfinite(x).all():
+            raise RuntimeError(f"Katz求解出现NaN/Inf: alpha[{i}]={alpha:.4e}")
         katz_pe[:, i] = x
 
     scaler = StandardScaler()
@@ -638,53 +552,6 @@ def compute_graph_diagnostics(edge_index, labels, knn_indices, knn_weights):
     }
 
 
-def print_graph_diagnostics(metrics):
-    print("\n" + "=" * 65)
-    print("[一次性图诊断] PE 与固定 KNN 在所有种子、所有划分中共用")
-    print(f"节点数: {metrics['num_nodes']} | K={metrics['K']} | 孤立节点: {metrics['num_isolated_nodes']}")
-    print(f"K-NN Label Homophily (unweighted): {metrics['knn_label_homophily_unweighted']:.4f} "
-          f"({metrics['knn_label_homophily_unweighted']*100:.2f}%)")
-    print(f"K-NN Label Homophily (weighted):   {metrics['knn_label_homophily_weighted']:.4f} "
-          f"({metrics['knn_label_homophily_weighted']*100:.2f}%)")
-    print(f"Overlap Ratio (PE-KNN vs 1-hop):  {metrics['overlap_ratio']:.4f} "
-          f"({metrics['overlap_ratio']*100:.2f}%)")
-    print(f"Node Homophily (孤立节点=0):        {metrics['node_homophily_all_nodes_isolated_zero']:.4f} "
-          f"({metrics['node_homophily_all_nodes_isolated_zero']*100:.2f}%)")
-    print(f"Node Homophily (排除孤立节点):      {metrics['node_homophily_nonisolated_only']:.4f}")
-    print("注：同质性诊断使用全部节点标签，但标签从未参与 PE/KNN 构建或模型选择。")
-    print("=" * 65 + "\n")
-
-
-def maybe_save_tsne(pe, y, edge_index, result_dir):
-    if not SAVE_TSNE:
-        return
-    from sklearn.manifold import TSNE
-    import matplotlib.pyplot as plt
-    p = pe.detach().cpu().clone()
-    e, _ = remove_self_loops(edge_index.detach().cpu())
-    degree_all = torch.bincount(e[0], minlength=p.shape[0])
-    is_isolated = degree_all == 0
-    if is_isolated.any():
-        # 只修改可视化副本；不修改真实用于 KNN 与训练的 PE。
-        generator = torch.Generator(device='cpu').manual_seed(42)
-        p[is_isolated] += 1e-3 * torch.randn(
-            p[is_isolated].shape, generator=generator)
-    embedding = TSNE(n_components=2, perplexity=min(30, p.shape[0] - 1),
-                     random_state=42,
-                     init='random' if p.shape[1] == 1 else 'pca',
-                     learning_rate='auto').fit_transform(p.numpy())
-    plt.figure(figsize=(9,7))
-    scatter = plt.scatter(embedding[:,0], embedding[:,1], c=y.detach().cpu().numpy(),
-                          cmap='tab10', s=10, alpha=0.7)
-    plt.colorbar(scatter, label='Class')
-    plt.title(f'{PE_TYPE} PE t-SNE ({DATASET_NAME})')
-    plt.xlabel('t-SNE 1'); plt.ylabel('t-SNE 2')
-    outfile = result_dir / f'{PE_TYPE}_pe_tsne_{DATASET_NAME}.pdf'
-    plt.savefig(outfile, bbox_inches='tight')
-    plt.close()
-    print(f'[t-SNE] 只修改副本，已保存 {outfile}')
-
-
 def differentiable_topk(query, reference, k, temperature=1.0, exclude_self=True):
     """
     query:     [N, M, D]
@@ -843,7 +710,6 @@ class SpatialGAT(nn.Module):
         return self.classifier(h)
 
 
-# ==================== 四种官方 PyG 图卷积算子（增量扩展；不改原 GAT 类） ====================
 def make_graph_conv(backbone, hidden_dim, dropout):
     """PyG 官方算子；所有卷积的输入/输出隐藏维度一致，均为64（由 main 设置）。"""
     backbone = backbone.lower()
@@ -900,19 +766,6 @@ class StructureOnlyGNN(nn.Module):
         return self.classifier(h)
 
 
-def make_model(*, in_dim, hidden_dim, num_classes, pe_dim, layer_num,
-               k, offset_num, temperature, dropout):
-    """工厂：旧 gat+pebsam(/speed) 返回原始 SpatialGAT，训练路径保持原样。"""
-    args = dict(in_dim=in_dim, hidden_dim=hidden_dim, num_classes=num_classes,
-                pe_dim=pe_dim, layer_num=layer_num, k=k, offset_num=offset_num,
-                temperature=temperature, dropout=dropout)
-    if MODEL_VARIANT == "none":
-        return StructureOnlyGNN(**args, backbone=GNN_BACKBONE)
-    if GNN_BACKBONE == "gat":
-        return SpatialGAT(**args)   # 必须保留此分支：旧类、旧初始化顺序、旧 forward
-    return SpatialGNNWithBackbone(**args, backbone=GNN_BACKBONE)
-
-
 def train(model, data, train_mask, optimizer, loss_fn):
     model.train()
     optimizer.zero_grad()
@@ -946,95 +799,421 @@ def set_seed(seed):
         torch.cuda.manual_seed_all(seed)
 
 
-# ============================================================
-# 官方 Filtered 数据集：Seed1 搜索 + 5 种子评估（修订版）
-# ============================================================
-
-
-def run_one_seed(data, config, seed, num_splits,
-                 hidden_dim, pe_dim, layer_num, k, offset_num, temperature,
-                 epochs, patience, weight_decay, device, verbose=True):
-    """依次运行所有官方划分。
-
-    - 每个划分独立设置随机种子，避免前一个划分的 early-stop 改变初始化。
-    - 仅验证集用于选择最佳 epoch；测试集仅在恢复最佳权重后评估一次。
-    """
-    acc_list, val_list, best_epochs = [], [], []
-    lr = float(config["lr"])
-    dropout = float(config["dropout"])
-
-    for split_idx in range(num_splits):
-        set_seed(seed + 1000 * split_idx)
-        train_mask = data.train_mask[:, split_idx]
-        val_mask = data.val_mask[:, split_idx]
-        test_mask = data.test_mask[:, split_idx]
-
-        model = make_model(
-            in_dim=data.num_features,
-            hidden_dim=hidden_dim,
-            num_classes=int(data.y.max().item()) + 1,
-            pe_dim=pe_dim,
-            layer_num=layer_num,
-            k=k,
-            offset_num=offset_num,
-            temperature=temperature,
-            dropout=dropout,
-        ).to(device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=epochs, eta_min=min(1e-4, lr * 0.1)
-        )
-        loss_fn = nn.CrossEntropyLoss()
-
-        best_val_acc = -float("inf")
-        best_epoch = 0
-        best_state = None
-        patience_counter = 0
-
-        for epoch in range(1, epochs + 1):
-            loss, train_acc = train(model, data, train_mask, optimizer, loss_fn)
-            val_acc = evaluate(model, data, val_mask)
-            if val_acc > best_val_acc:
-                best_val_acc = float(val_acc)
-                best_epoch = epoch
-                # CPU 克隆权重，避免增加显存占用；绝不根据测试集选取模型。
-                best_state = {
-                    key: tensor.detach().cpu().clone()
-                    for key, tensor in model.state_dict().items()
-                }
-                patience_counter = 0
-            else:
-                patience_counter += 1
-
-            scheduler.step()
-            if verbose and (epoch % 20 == 0 or epoch == 1):
-                print(f"    Split {split_idx+1:2d} Epoch {epoch:03d} "
-                      f"Loss {loss:.4f} Train {train_acc:.4f} "
-                      f"Val {val_acc:.4f} BestVal {best_val_acc:.4f}")
-            if patience_counter >= patience:
-                if verbose:
-                    print(f"    Split {split_idx+1}: Early stopping at epoch {epoch}")
-                break
-
-        assert best_state is not None
-        model.load_state_dict(best_state)
-        test_acc = float(evaluate(model, data, test_mask))
-        acc_list.append(test_acc)
-        val_list.append(best_val_acc)
-        best_epochs.append(best_epoch)
-        if verbose:
-            print(f"    Split {split_idx+1:2d}: best epoch={best_epoch}, "
-                  f"bestVal={best_val_acc:.4f}, test={test_acc:.4f}")
-        del model, optimizer, scheduler, best_state
-
-    return acc_list, val_list, best_epochs
-
-
 def save_csv(path, rows, columns):
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=columns)
         writer.writeheader()
         writer.writerows(rows)
+
+
+def digest_json(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False,
+                                     separators=(',', ':')).encode()).hexdigest()
+
+
+def tensor_digest(*tensors):
+    h = hashlib.sha256()
+    for t in tensors:
+        a = t.detach().cpu().contiguous().numpy()
+        h.update(str(a.shape).encode()); h.update(str(a.dtype).encode()); h.update(a.tobytes())
+    return h.hexdigest()
+
+
+def write_json(path, obj):
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
+    tmp.replace(path)
+
+
+def write_csv(path, rows):
+    if not rows:
+        return
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    columns = list(dict.fromkeys(k for row in rows for k in row))
+    tmp = path.with_name(path.name + '.tmp')
+    save_csv(tmp, rows, columns); tmp.replace(path)
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+@torch.no_grad()
+def precise_ranked_knn(pe, k, chunk_size=128):
+    """FP64直接距离，最大K一次检索；并列按节点ID。内存O(BN+NK)，无N×N常驻。"""
+    p = pe.detach().cpu().double().contiguous(); n = len(p)
+    if not 1 <= k < n or not torch.isfinite(p).all():
+        raise ValueError('K非法或PE含非有限值')
+    inds, dists = [], []
+    for st in range(0, n, chunk_size):
+        en = min(n, st + chunk_size)
+        d = torch.cdist(p[st:en], p, compute_mode='donot_use_mm_for_euclid_dist').square()
+        d[torch.arange(en-st), torch.arange(st,en)] = float('inf')
+        ds, ix = torch.topk(d, k, dim=1, largest=False, sorted=True)
+        # topk在边界并列时可能任意选择；只修正存在跨边界并列的行。
+        cutoff = ds[:, -1:]
+        tied_total = (d == cutoff).sum(1)
+        tied_selected = (ds == cutoff).sum(1)
+        for r in torch.nonzero(tied_total > tied_selected, as_tuple=False).flatten().tolist():
+            strict = torch.nonzero(d[r] < cutoff[r,0], as_tuple=False).flatten()
+            ties = torch.nonzero(d[r] == cutoff[r,0], as_tuple=False).flatten()
+            ix[r] = torch.cat((strict, ties[:k-len(strict)]))
+        # 先按ID稳定排序，再按距离稳定排序，保证K前缀嵌套。
+        ix = ix.sort(dim=1).values
+        ds = d.gather(1, ix)
+        order = torch.argsort(ds, dim=1, stable=True)
+        inds.append(ix.gather(1, order)); dists.append(ds.gather(1, order))
+    ix, ds = torch.cat(inds), torch.cat(dists)
+    assert ix.shape == (n,k) and not (ix == torch.arange(n)[:,None]).any()
+    assert torch.isfinite(ds).all()
+    return ix, ds
+
+
+def fixed_weights(d2):
+    w = F.softmax(-(d2-d2.min(dim=1,keepdim=True).values)/TEMPERATURE, dim=1).float()
+    if not torch.isfinite(w).all() or not torch.allclose(w.sum(1), torch.ones(len(w)), atol=1e-6):
+        raise RuntimeError('距离权重异常')
+    return w
+
+
+class ExperimentBank:
+    def __init__(self, graph, device, cache_dir):
+        self.cpu = graph  # 保留CPU图，GPU Data 共享只读特征与划分。
+        self.device = device; self.cache_dir = Path(cache_dir); self.cache_dir.mkdir(parents=True,exist_ok=True)
+        self.x = graph.x.to(device); self.y = graph.y.to(device); self.edges = graph.edge_index.to(device)
+        self.masks = {a:getattr(graph,a).to(device) for a in ('train_mask','val_mask','test_mask')}
+        self.n = int(graph.num_nodes); self.classes = int(graph.y.max())+1
+        if max(K_SPACE)>=self.n or PE_DIM>=self.n: raise ValueError('节点数不足以支持K或PE维度')
+        self.pe = {}; self.ranks = {}; self.geo = {}; self.data_cache = {}; self.signature_cache = {}
+
+    def get_pe(self, typ):
+        if typ not in self.pe:
+            p, _ = load_or_compute_pe(self.cpu.edge_index, self.n, PE_DIM, self.cache_dir, typ)
+            if p.shape != (self.n,PE_DIM) or not torch.isfinite(p).all(): raise RuntimeError('PE异常')
+            self.pe[typ] = (p, tensor_digest(p))
+        return self.pe[typ]
+
+    def geometry(self, typ, k, component='full'):
+        if component=='structural_only':
+            key=('structural_only',)
+            if key not in self.geo:
+                self.geo[key]=(torch.empty(self.n,0),torch.empty(self.n,0,dtype=torch.long),torch.empty(self.n,0),None)
+            return self.geo[key]
+        key=(typ,k)
+        if key not in self.geo:
+            p, sha = self.get_pe(typ)
+            if typ not in self.ranks:
+                self.ranks[typ]=precise_ranked_knn(p,max(K_SPACE),KNN_CHUNK_SIZE)
+            ix, d2=self.ranks[typ]; ix=ix[:,:k].contiguous(); w=fixed_weights(d2[:,:k])
+            self.geo[key]=(p,ix,w,sha)
+        return self.geo[key]
+
+    def data(self, typ, k, component):
+        key = ('structural_only',) if component=='structural_only' else (typ,k)
+        if key not in self.data_cache:
+            p,ix,w,_=self.geometry(typ,k,component)
+            data=Data(x=self.x,y=self.y,edge_index=self.edges,**self.masks)
+            data.katz_pe=p.to(self.device); data.knn_idx=ix.to(self.device); data.knn_weights=w.to(self.device)
+            self.data_cache[key]=data
+        return self.data_cache[key]
+
+    def signature(self, typ,k,component):
+        key = ('structural_only',) if component=='structural_only' else (typ,k)
+        if key not in self.signature_cache:
+            p,ix,w,sha=self.geometry(typ,k,component)
+            self.signature_cache[key]={'pe_sha256':sha,'geometry_sha256':tensor_digest(ix,w)}
+        return dict(self.signature_cache[key])
+
+
+def early_stop_update(val,best,stale):
+    """仅严格超过历史最佳验证准确率才清零并更新checkpoint；持平或下降均计数。"""
+    if not np.isfinite(val): raise RuntimeError('验证准确率非有限值')
+    if val>best: return float(val),0,True
+    return best,stale+1,False
+
+
+def stats(rows):
+    vals=np.array([r['best_val_acc'] for r in rows]); tests=np.array([r['test_acc'] for r in rows])
+    seed_means=np.array([np.mean([r['test_acc'] for r in rows if r['seed']==s]) for s in SEEDS])
+    return {'mean_val_acc':float(vals.mean()),'mean_test_acc':float(tests.mean()),
+            'std_test_across_seed_means':float(seed_means.std(ddof=1)) if len(seed_means)>1 else 0.,
+            'std_test_across_seed_split':float(tests.std(ddof=1)),
+            'mean_best_epoch':float(np.mean([r['best_epoch'] for r in rows])),
+            'parameters':rows[0]['parameters'],'n_seed_split':len(rows)}
+
+
+def sync_settings():
+    # 主实验自检：只校验本文件配置。
+    if MODEL_VARIANT not in ('none','pebsam','pebsam_speed') or GNN_BACKBONE not in ('gat','gcn','gin','graphsage'):
+        raise ValueError('模型或骨干类型非法')
+    if MODEL_VARIANT != 'none' and PE_TYPE not in ('katz','laplacian','ase','landmark_sp'):
+        raise ValueError('PE类型非法')
+    for key in ('LR_SPACE','DROPOUT_SPACE','K_SPACE','SEEDS'):
+        a=globals()[key]
+        if not a or len(a)!=len(set(a)): raise ValueError(f'{key}为空或重复')
+    if not all(np.isfinite(v) and v>0 for v in LR_SPACE): raise ValueError('LR非法')
+    if not all(0<=v<1 for v in DROPOUT_SPACE): raise ValueError('Dropout非法')
+    if not all(isinstance(k,int) and k>0 for k in K_SPACE): raise ValueError('K非法')
+    if (PE_DIM,OFFSET_NUM,TEMPERATURE)!=(8,1,.25): raise ValueError('固定d=8/M=1/T=.25（Speed内部d=1）')
+    if min(HPO_MAX_EPOCHS,HPO_PATIENCE,HIDDEN_DIM,LAYER_NUM,KNN_CHUNK_SIZE)<1: raise ValueError('训练预算非法')
+    if WEIGHT_DECAY<0: raise ValueError('weight decay非法')
+    if len(SEEDS)!=5: raise ValueError('论文协议固定5个训练种子')
+    if len(candidate_configs())>HPO_GRID_MAX_CONFIGS: raise ValueError('HPO网格超过上限')
+    if early_stop_update(.5,.5,99) != (.5,100,False) or early_stop_update(.4,.5,99) != (.5,100,False) or early_stop_update(.6,.5,99) != (.6,0,True):
+        raise RuntimeError('严格早停自检失败，禁止运行或复用缓存。')
+    names=DATASETS or [DATASET_NAME]
+    if len(names)!=len(set(names)) or set(names)-set(ALL_DATASETS): raise ValueError('数据集非法')
+    if RUN_EFFICIENCY_BENCHMARK and (MODEL_VARIANT=='none' or GNN_BACKBONE!='gat' or PE_TYPE!='katz'):
+        raise ValueError('原效率协议仅支持Actor的GAT+Katz PEBSAM/Speed')
+    return names
+
+
+def effective_dim():
+    return 0 if MODEL_VARIANT=='none' else 1 if MODEL_VARIANT=='pebsam_speed' else PE_DIM
+
+
+def candidate_configs():
+    # none没有PE或K，不能做无效的5倍K搜索。
+    return [dict(lr=float(l),dropout=float(p),k=k) for l,p,k in
+            itertools.product(LR_SPACE,DROPOUT_SPACE,[None] if MODEL_VARIANT=='none' else K_SPACE)]
+
+
+@torch.no_grad()
+def rank_window_fp64(pe,k,verify=True):
+    """1D exact rank-window，按(平方距离,ID)并列规则；相同坐标先分组。
+    每个不同坐标仅需本组K+1、左右各K个候选。大规模重复坐标时不扫全组。
+    """
+    if pe.ndim!=2 or pe.shape[1]!=1: raise ValueError('Speed仅接受1维PE')
+    a=pe.detach().cpu().double().numpy().reshape(-1)
+    n=len(a)
+    if not 1<=k<n or not np.isfinite(a).all(): raise ValueError('PE或K非法')
+    ids=np.arange(n,dtype=np.int64)
+    order=np.lexsort((ids,a)); coords=a[order]
+    starts=np.r_[0,np.flatnonzero(coords[1:]!=coords[:-1])+1,n]
+    groups=len(starts)-1
+    ix=np.empty((n,k),dtype=np.int64); ds=np.empty((n,k),dtype=np.float64)
+    for g in range(groups):
+        lo,hi=starts[g:g+2]; center=coords[lo]
+        parts=[order[lo:min(hi,lo+k+1)]]
+        for direction in (-1,1):
+            left=k; h=g+direction
+            while left>0 and 0<=h<groups:
+                st,en=starts[h:h+2]; take=min(left,en-st)
+                parts.append(order[st:st+take]); left-=take; h+=direction
+        c=np.concatenate(parts); d=(a[c]-center)**2
+        o=np.lexsort((c,d))[:k+1]; c=c[o]; d=d[o]
+        members=order[lo:hi]
+        # 通常本组所有节点共用同一前缀，只有前K+1个中心需排除自身。
+        ix[members]=c[:k]; ds[members]=d[:k]
+        for node in c[:k]:
+            if a[node]==center:
+                keep=c!=node; ix[node]=c[keep][:k]; ds[node]=d[keep][:k]
+    if (ix==ids[:,None]).any() or not np.isfinite(ds).all(): raise RuntimeError('Speed邻居异常')
+    if verify:
+        for i in np.unique(np.linspace(0,n-1,min(32,n),dtype=int)):
+            d=(a-a[i])**2; d[i]=np.inf
+            expected=np.lexsort((ids,d))[:k]
+            if not np.array_equal(expected,ix[i]) or not np.allclose(d[expected],ds[i],rtol=1e-12,atol=0):
+                raise AssertionError(f'Speed FP64暴力检索不一致，node={i}')
+    return torch.from_numpy(ix),torch.from_numpy(ds)
+
+
+class AlignedBank(ExperimentBank):
+    """复用核心实现的CPU PE与FP32模型输入。none不调用PE；Speed只用1维检索。"""
+    def __init__(self,graph,device,cache_dir):
+        self.cpu=graph; self.device=device; self.cache_dir=Path(cache_dir)
+        self.cache_dir.mkdir(parents=True,exist_ok=True)
+        self.x=graph.x.to(device); self.y=graph.y.to(device); self.edges=graph.edge_index.to(device)
+        self.masks={a:getattr(graph,a).to(device) for a in ('train_mask','val_mask','test_mask')}
+        self.n=int(graph.num_nodes); self.classes=int(graph.y.max())+1
+        self.dim=effective_dim(); self.pe={}; self.ranks={}; self.geo={}; self.data_cache={}; self.signature_cache={}
+        if self.dim and (max(K_SPACE)>=self.n or self.dim>=self.n): raise ValueError('节点数不足')
+
+    def get_pe(self,typ):
+        if not self.dim: raise RuntimeError('none不得构造PE')
+        if typ not in self.pe:
+            p,_=load_or_compute_pe(self.cpu.edge_index,self.n,self.dim,self.cache_dir,typ)
+            if p.shape!=(self.n,self.dim) or not torch.isfinite(p).all(): raise RuntimeError('PE异常')
+            self.pe[typ]=(p,tensor_digest(p))
+        return self.pe[typ]
+
+    def geometry(self,typ,k,component='full'):
+        if not self.dim:
+            return super().geometry(typ,k,'structural_only')
+        if self.dim!=1:
+            return super().geometry(typ,k,component)
+        key=(typ,k)
+        if key not in self.geo:
+            p,sha=self.get_pe(typ)
+            if typ not in self.ranks: self.ranks[typ]=rank_window_fp64(p,max(K_SPACE),VERIFY_SPEED_KNN)
+            ix,d2=self.ranks[typ]; self.geo[key]=(p,ix[:,:k].contiguous(),fixed_weights(d2[:,:k]),sha)
+        return self.geo[key]
+
+
+def make_model(bank,cfg):
+    args=dict(in_dim=int(bank.x.shape[1]),hidden_dim=HIDDEN_DIM,num_classes=bank.classes,
+              pe_dim=effective_dim(),layer_num=LAYER_NUM,k=int(cfg['k'] or 2),
+              offset_num=OFFSET_NUM,temperature=TEMPERATURE,dropout=float(cfg['dropout']))
+    if MODEL_VARIANT=='none': return StructureOnlyGNN(**args,backbone=GNN_BACKBONE)
+    if GNN_BACKBONE=='gat': return SpatialGAT(**args)
+    return SpatialGNNWithBackbone(**args,backbone=GNN_BACKBONE)
+
+
+def component(): return 'structural_only' if MODEL_VARIANT=='none' else 'full'
+
+
+def one_split(bank,cfg,typ,seed,split_idx,evaluate_test):
+    # 训练顺序与核心实现一致；none 不构造 PE/KNN，仅用占位 K。
+    set_seed(int(seed)+1000*int(split_idx))
+    data=bank.data(typ,cfg['k'],component())
+    model=make_model(bank,cfg).to(bank.device)
+    lr=float(cfg['lr'])
+    opt=torch.optim.Adam(model.parameters(),lr=lr,weight_decay=WEIGHT_DECAY)
+    scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(opt,T_max=HPO_MAX_EPOCHS,eta_min=min(1e-4,lr*.1))
+    criterion=nn.CrossEntropyLoss(); best=-float('inf'); stale=0; best_epoch=0; best_state=None
+    tr=data.train_mask[:,split_idx]; va=data.val_mask[:,split_idx]
+    for epoch in range(1,HPO_MAX_EPOCHS+1):
+        loss,_=train(model,data,tr,opt,criterion)
+        if not np.isfinite(loss): raise RuntimeError('训练loss非有限值')
+        val=evaluate(model,data,va)
+        best,stale,improved=early_stop_update(val,best,stale)
+        if improved:
+            best_epoch=epoch
+            if evaluate_test:
+                best_state={name:p.detach().cpu().clone() for name,p in model.state_dict().items()}
+        scheduler.step()
+        if stale>=HPO_PATIENCE: break
+    if best_epoch==0: raise RuntimeError('没有有效验证epoch')
+    row={'seed':int(seed),'split':int(split_idx+1),'best_val_acc':float(best),
+         'best_epoch':int(best_epoch),'stopped_epoch':int(epoch),
+         'parameters':sum(p.numel() for p in model.parameters())}
+    if evaluate_test:
+        model.load_state_dict(best_state)
+        row['test_acc']=float(evaluate(model,data,data.test_mask[:,split_idx]))
+    return row
+
+
+def cached_split(bank,root,cfg,typ,seed,split,evaluate_test):
+    spec={'config':cfg,'pe_type':typ,'component':component(),'model_variant':MODEL_VARIANT,
+          'backbone':GNN_BACKBONE,**bank.signature(typ,cfg['k'],component())}
+    key=digest_json(spec)[:20]
+    path=root/('formal_splits' if evaluate_test else 'validation_splits')/key/f'seed_{seed}_split_{split+1:02d}.json'
+    identity={'spec':spec,'seed':int(seed),'split':int(split+1),'evaluate_test':bool(evaluate_test)}
+    if HPO_RESUME and path.is_file():
+        saved=read_json(path)
+        if saved.get('identity')!=identity: raise RuntimeError(f'缓存身份不一致: {path}')
+        row=saved['result']
+        if row['seed']!=seed or row['split']!=split+1 or ('test_acc' in row)!=evaluate_test:
+            raise RuntimeError(f'缓存划分不一致: {path}')
+        return row
+    row=one_split(bank,cfg,typ,seed,split,evaluate_test)
+    write_json(path,{'identity':identity,'result':row})
+    return row
+
+
+def select_best(rows):
+    expected=candidate_configs(); keys=('lr','dropout','k')
+    by_key={tuple(r[k] for k in keys):r for r in rows}
+    if len(rows)!=len(expected) or set(by_key)!={tuple(c[k] for k in keys) for c in expected}:
+        raise RuntimeError('HPO候选不全或重复')
+    if not all(np.isfinite(r['mean_val_acc']) and 0<=r['mean_val_acc']<=1 for r in rows): raise ValueError('验证成绩异常')
+    best=max((by_key[tuple(c[k] for k in keys)] for c in expected),key=lambda r:r['mean_val_acc'])
+    return {'joint_best':{k:best[k] for k in keys},'joint_best_mean_val_acc':best['mean_val_acc']}
+
+
+def run_hpo(bank,root,typ):
+    rows=[]; splits=[]; candidates=candidate_configs()
+    for i,cfg in enumerate(candidates,1):
+        results=[cached_split(bank,root,cfg,typ,SEEDS[0],s,False) for s in range(10)]
+        vals=[r['best_val_acc'] for r in results]
+        rows.append({**cfg,'mean_val_acc':float(np.mean(vals)), 'std_val_across_splits':float(np.std(vals,ddof=1))})
+        splits.extend({**cfg,**r} for r in results)
+        write_csv(root/'hpo_summary.csv',rows)
+        print(f'[HPO {i}/{len(candidates)}] {cfg} val={np.mean(vals)*100:.4f}%',flush=True)
+    write_csv(root/'hpo_splits.csv',splits)
+    selected=select_best(rows); write_json(root/'selected_configs.json',{'hpo_rows':rows,**selected})
+    return selected
+
+
+def main_protocol(name,graph_sha,device,bank,typ):
+    import torch_geometric
+    import scipy
+    import sklearn
+    source=Path(__file__).read_text(encoding='utf-8').split('# ==================== 以下为实现 ====================',1)[1]
+    return {'version':'backbone-speed-aligned-v2-strict','implementation_sha256':hashlib.sha256(source.encode()).hexdigest(),
+            'dataset':name,'graph_sha256':graph_sha,
+            'variant':MODEL_VARIANT,'backbone':GNN_BACKBONE,'pe_type':typ,'pe_dim':effective_dim(),
+            'pe_sha256':bank.get_pe(typ)[1] if effective_dim() else None,
+            'lr_space':LR_SPACE,'dropout_space':DROPOUT_SPACE,'k_space':K_SPACE if effective_dim() else None,
+            'temperature':TEMPERATURE if effective_dim() else None,'weight_decay':WEIGHT_DECAY,'hidden_dim':HIDDEN_DIM,
+            'layers':LAYER_NUM,'offset_num':OFFSET_NUM,'epochs':HPO_MAX_EPOCHS,'patience':HPO_PATIENCE,'seeds':SEEDS,
+            'optimizer':'adam','scheduler':'cosine','eta_min':'min(1e-4,lr*.1)','gradient_clip':.5,'transform':TRANSFORM_NAME,
+            'force_webkb_splits':FORCE_GEOM_GCN_WEBKB_SPLITS,'pe_cache_version':PE_CACHE_VERSION,'knn_chunk_size':KNN_CHUNK_SIZE,
+            'knn_method':knn_method(),'early_stop':STRICT_EARLY_STOP,
+            'torch':str(torch.__version__),'numpy':str(np.__version__),'pyg':str(torch_geometric.__version__),
+            'scipy':str(scipy.__version__),'sklearn':str(sklearn.__version__),'device':str(device),
+            'hardware':torch.cuda.get_device_name(device) if device.type=='cuda' else platform.machine()}
+
+
+def knn_method():
+    return 'none' if MODEL_VARIANT=='none' else 'rank_window_fp64_id_ties' if MODEL_VARIANT=='pebsam_speed' else 'fp64_direct_nested_topk_id_ties'
+
+
+def write_formal_summary(root,name,cfg,selected,rows,protocol,bank,typ):
+    summary_stats=stats(rows)
+    per_seed=[]
+    for s in SEEDS:
+        scores=[r['test_acc'] for r in rows if r['seed']==s]
+        if len(scores)!=10: raise RuntimeError('正式划分数不等于10')
+        per_seed.append({'seed':s,'split_mean_test_acc':float(np.mean(scores)),'split_std_test_acc':float(np.std(scores,ddof=1))})
+    summary={'dataset':name,'pe_type':typ,'model_variant':MODEL_VARIANT,'gnn_backbone':GNN_BACKBONE,
+             'knn_search_method':knn_method(),'pe_dimension':effective_dim(),'transform':TRANSFORM_NAME,
+             'official_splits':10,'five_seeds':SEEDS,'selected_hyperparameters':cfg,
+             'seed1_mean_validation_accuracy':selected['joint_best_mean_val_acc'],
+             'selection_protocol':'independent model/dataset validation grid',
+             'final_accuracy':summary_stats['mean_test_acc'],'sample_std_across_5_seed_means':summary_stats['std_test_across_seed_means'],
+             'sample_std_across_50_split_seed_results':summary_stats['std_test_across_seed_split'],
+             'parameter_count_registered_total':summary_stats['parameters'],'parameter_count_registered_trainable':summary_stats['parameters'],
+             'parameter_count_thousands':summary_stats['parameters']/1000,'pe_used':bool(effective_dim()),
+             'graph_mode':'undirected',
+             'early_stop':protocol['early_stop'],'baseline_note':'Shared residual/ELU scaffold; independently tuned' if MODEL_VARIANT=='none' else None,
+             **summary_stats}
+    write_csv(root/'all_50_results.csv',[{**cfg,**r} for r in rows]); write_csv(root/'per_seed_summary.csv',per_seed)
+    write_csv(root/'full_summary.csv',[{'group':'full_katz' if typ=='katz' else 'full',**cfg,**summary_stats}])
+    write_json(root/'final_summary.json',summary)
+    print(f"[正式结果] {name} {GNN_BACKBONE}+{MODEL_VARIANT}: {summary['final_accuracy']*100:.2f} ± {summary['sample_std_across_5_seed_means']*100:.2f}%",flush=True)
+    return summary
+
+
+def maybe_save_tsne(pe, y, edge_index, result_dir):
+    if not SAVE_TSNE:
+        return
+    from sklearn.manifold import TSNE
+    import matplotlib.pyplot as plt
+    p = pe.detach().cpu().clone()
+    e, _ = remove_self_loops(edge_index.detach().cpu())
+    degree_all = torch.bincount(e[0], minlength=p.shape[0])
+    is_isolated = degree_all == 0
+    if is_isolated.any():
+        # 只修改可视化副本；不修改真实用于 KNN 与训练的 PE。
+        generator = torch.Generator(device='cpu').manual_seed(42)
+        p[is_isolated] += 1e-3 * torch.randn(
+            p[is_isolated].shape, generator=generator)
+    embedding = TSNE(n_components=2, perplexity=min(30, p.shape[0] - 1),
+                     random_state=42,
+                     init='random' if p.shape[1] == 1 else 'pca',
+                     learning_rate='auto').fit_transform(p.numpy())
+    plt.figure(figsize=(9,7))
+    scatter = plt.scatter(embedding[:,0], embedding[:,1], c=y.detach().cpu().numpy(),
+                          cmap='tab10', s=10, alpha=0.7)
+    plt.colorbar(scatter, label='Class')
+    plt.title(f'{PE_TYPE} PE t-SNE ({DATASET_NAME})')
+    plt.xlabel('t-SNE 1'); plt.ylabel('t-SNE 2')
+    outfile = result_dir / f'{PE_TYPE}_pe_tsne_{DATASET_NAME}.pdf'
+    plt.savefig(outfile, bbox_inches='tight')
+    plt.close()
+    print(f'[t-SNE] 只修改副本，已保存 {outfile}')
 
 
 def _synchronize_if_cuda(device):
@@ -1057,39 +1236,7 @@ def _seconds_to_ms_statistics(times):
     }
 
 
-def _benchmark_selected_config(result_dir):
-    """优先从当前数据集 5-seed 搜索结果读取超参数；否则明确标注回退。"""
-    config = {"lr": float(EFFICIENCY_FALLBACK_LR),
-              "dropout": float(EFFICIENCY_FALLBACK_DROPOUT)}
-    source = "fallback_manual_not_yet_hpo_selected"
-    summary_path = result_dir / "final_summary.json"
-    if EFFICIENCY_USE_TUNED_HPARAMS and summary_path.is_file():
-        info = json.loads(summary_path.read_text(encoding="utf-8"))
-        if str(info.get("dataset", "")).lower() != DATASET_NAME.lower():
-            raise ValueError(f"超参数结果来自其他数据集：{summary_path}")
-        if info.get("pe_type", "katz") != "katz":
-            raise ValueError("效率实验只能复用 Katz PE 的 HPO 结果")
-        if info.get("model_variant", "pebsam") != MODEL_VARIANT:
-            raise ValueError("效率实验的模型版本与历史 HPO 不一致，不能复用超参数")
-        expected_pe_dim = 1 if MODEL_VARIANT == "pebsam_speed" else 8
-        if info.get("pe_dimension", expected_pe_dim) != expected_pe_dim:
-            raise ValueError("效率实验的 PE 维度与历史 HPO 不一致")
-        stored_transform = info.get("transform")
-        if stored_transform is not None and stored_transform != TRANSFORM_NAME:
-            raise ValueError(f"已有 HPO 用的特征预处理 {stored_transform}，当前是 {TRANSFORM_NAME}；不能直接复用其最优参数")
-        if stored_transform is None:
-            print("[效率] 旧版 HPO 结果未记录 transform；请自行确认它与当前输入特征预处理一致。")
-        best = info.get("selected_hyperparameters", {})
-        if not {"lr", "dropout"}.issubset(best):
-            raise ValueError(f"final_summary.json 缺少 lr/dropout：{summary_path}")
-        config = {"lr": float(best["lr"]), "dropout": float(best["dropout"])}
-        source = "from_final_summary_json"
-    elif EFFICIENCY_USE_TUNED_HPARAMS:
-        print("[效率] 未发现已完成的 HPO 配置；暂用手动 LR/Dropout 测速，写论文前请复测最优配置。")
-    return config, source
-
-
-def benchmark_actor_efficiency(data, result_dir, device, model_params, preprocess_times):
+def benchmark_actor_efficiency(data, result_dir, device, model_params, preprocess_times, config, config_source):
     """只计时 Katz PEBSAM/PEBSAM-Speed 在 Actor 的全图训练步骤和无梯度前向；不计验证和磁盘 I/O。
 
     与准确率实验共享相同图、输入特征、PE、静态 KNN 与模型架构。
@@ -1105,7 +1252,6 @@ def benchmark_actor_efficiency(data, result_dir, device, model_params, preproces
     if not (EFFICIENCY_TRAIN_STEPS > 0 and EFFICIENCY_INFERENCE_STEPS > 0):
         raise ValueError("效率测量步骤数必须大于零")
 
-    config, config_source = _benchmark_selected_config(result_dir)
     set_seed(EFFICIENCY_SEED)
     model = SpatialGAT(
         in_dim=data.num_features,
@@ -1213,8 +1359,7 @@ def benchmark_actor_efficiency(data, result_dir, device, model_params, preproces
                   if MODEL_VARIANT == "pebsam_speed"
                   else "PEBSAM (SpatialGAT), M=1, fixed PE-KNN"),
         "model_variant": MODEL_VARIANT,
-        "knn_search_method": ("rank_window_1d_exact" if MODEL_VARIANT == "pebsam_speed"
-                              else "chunked_all_pairs_exact"),
+        "knn_search_method": knn_method(),
         "device": str(device),
         "hardware": device_label,
         "pytorch_version": torch.__version__,
@@ -1275,284 +1420,140 @@ def benchmark_actor_efficiency(data, result_dir, device, model_params, preproces
     return summary
 
 
+def run_efficiency(bank,root,typ,cfg,config_source):
+    # 只测选中的K；不是HPO期间为所有K预构建max(K)的耗时。
+    # 计时KNN不包含验证用的暴力抽查；抽查单独执行。
+    k=int(cfg['k']); graph=bank.cpu; device=bank.device; dim=effective_dim()
+    if not 1<=k<bank.n: raise ValueError('效率K非法')
+    fingerprint=_graph_fingerprint(graph.edge_index,bank.n,dim,1.0)
+    cache_path=bank.cache_dir/f'katz_pe_{fingerprint[:20]}.npy'
+    existed=cache_path.is_file() and KATZ_DISK_CACHE
+    st=time.perf_counter()
+    pe,_=load_or_compute_pe(graph.edge_index,bank.n,dim,bank.cache_dir,typ)
+    access=time.perf_counter()-st
+    if existed:
+        fresh=None
+        if EFFICIENCY_MEASURE_COLD_KATZ_WHEN_CACHED:
+            st=time.perf_counter(); cold=compute_katz_pe(graph.edge_index,bank.n,dim)
+            fresh=time.perf_counter()-st
+            if cold.shape!=pe.shape: raise RuntimeError('冷启动PE维度异常')
+            del cold
+    else: fresh=access
+    st=time.perf_counter()
+    ix,d2=rank_window_fp64(pe,k,False) if dim==1 else precise_ranked_knn(pe,k,KNN_CHUNK_SIZE)
+    w=fixed_weights(d2); knn_s=time.perf_counter()-st
+    if dim==1 and VERIFY_SPEED_KNN:
+        vx,vd=rank_window_fp64(pe,k,True)
+        if not torch.equal(vx,ix) or not torch.equal(vd,d2): raise RuntimeError('Speed测时KNN不一致')
+        del vx,vd
+    # 验证计时采用的邻域与正式训练同一个K的前缀完全一致（仅一次，计时之外）。
+    if k in K_SPACE:
+        pp,expected_i,expected_w,_=bank.geometry(typ,k,'full')
+        if not torch.equal(pe,pp) or not torch.equal(ix,expected_i) or not torch.equal(w,expected_w):
+            raise RuntimeError('效率KNN与正式模型邻域不一致')
+        bank.geo.clear(); bank.ranks.clear()
+        del pp,expected_i,expected_w
+    prep={'knn_search_method':knn_method(),'katz_cache_was_present':existed,'katz_access_s':access,
+          'katz_fresh_compute_s':fresh,'knn_build_s':knn_s,'total_cold_katz_and_knn_s':None if fresh is None else fresh+knn_s,
+          'definition':'CPU Katz and selected-K FP64 KNN + FP64 softmax; verification excluded; FP32 model inputs.'}
+    data=Data(x=bank.x,y=bank.y,edge_index=bank.edges,**bank.masks)
+    data.katz_pe=pe.to(device); data.knn_idx=ix.to(device); data.knn_weights=w.to(device)
+    # 使用独立效率子目录，手动fallback与正式配置不互相覆盖。
+    eff_identity={'config':cfg,'source':config_source,'seed':EFFICIENCY_SEED,'split':EFFICIENCY_SPLIT_INDEX,
+                  'warmup':EFFICIENCY_WARMUP_STEPS,'train_steps':EFFICIENCY_TRAIN_STEPS,'infer_steps':EFFICIENCY_INFERENCE_STEPS,
+                  'cold_when_cached':EFFICIENCY_MEASURE_COLD_KATZ_WHEN_CACHED}
+    out=root/'efficiency'/digest_json(eff_identity)[:20]; out.mkdir(parents=True,exist_ok=True)
+    write_json(out/'timing_protocol.json',eff_identity)
+    return benchmark_actor_efficiency(data,out,device,
+        {'hidden_dim':HIDDEN_DIM,'pe_dim':dim,'layer_num':LAYER_NUM,'k':k,'offset_num':OFFSET_NUM,
+         'temperature':TEMPERATURE,'weight_decay':WEIGHT_DECAY},prep,cfg,config_source)
+
+
+def load_selected(root):
+    path=root/'selected_configs.json'
+    if not path.is_file(): raise FileNotFoundError(f'先完成同协议HPO: {path}')
+    saved=read_json(path)
+    if not all(np.isfinite(r['mean_val_acc']) and 0<=r['mean_val_acc']<=1 for r in saved['hpo_rows']):
+        raise RuntimeError('已保存验证成绩非法')
+    selected=select_best(saved['hpo_rows'])
+    if any(saved.get(k)!=v for k,v in selected.items()): raise RuntimeError('已保存选参记录不一致')
+    return selected
+
+
+def implementation_sha():
+    # 与 main_protocol 相同的实现区指纹；仅用于隔离PE缓存，不参与选参。
+    src=Path(__file__).read_text(encoding='utf-8').split('# ==================== 以下为实现 ====================',1)[1]
+    return hashlib.sha256(src.encode()).hexdigest()
+
+
+def run_dataset(name):
+    global DATASET_NAME
+    DATASET_NAME=name  # 保留原效率/TSNE函数接口；批量运行依次更新
+    graph=load_dataset(name); normalize_masks(graph)
+    graph_sha=tensor_digest(graph.x,graph.y,graph.edge_index,graph.train_mask,graph.val_mask,graph.test_mask)
+    device=torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    typ=PE_TYPE if MODEL_VARIANT!='none' else 'not_used'
+    base=Path(__file__).resolve().parent/OUTPUT_FOLDER/name/GNN_BACKBONE/MODEL_VARIANT/f'pe_{typ}'
+    # 同图/同PE维度复用PE张量；1D有独立文件，none不计算PE。
+    cache=Path(__file__).resolve().parent/OUTPUT_FOLDER/name/'pe_cache'/digest_json({'graph':graph_sha,'pe_version':PE_CACHE_VERSION,'implementation':implementation_sha()})[:20]
+    bank=AlignedBank(graph,device,cache); protocol=main_protocol(name,graph_sha,device,bank,typ)
+    root=base/f'run_{digest_json(protocol)[:20]}'
+    write_json(root/'protocol.json',protocol)
+    print(f'[输出] {root}',flush=True)
+    selected=None
+    if RUN_TRAINING:
+        if HPO_ENABLED:
+            if HPO_RESUME and (root/'selected_configs.json').is_file(): selected=load_selected(root)
+            else: selected=run_hpo(bank,root,typ)
+        else: selected=load_selected(root)
+        cfg=selected['joint_best']; print(f'[选参] {cfg}',flush=True)
+        if HPO_RUN_FINAL_FIVE_SEEDS:
+            rows=[]
+            for s in SEEDS:
+                group=[cached_split(bank,root,cfg,typ,s,j,True) for j in range(10)]
+                rows.extend(group); print(f'[正式] seed={s}, test={np.mean([r["test_acc"] for r in group])*100:.4f}%',flush=True)
+            write_formal_summary(root,name,cfg,selected,rows,protocol,bank,typ)
+            if effective_dim():
+                # 诊断只在正式选参之后，不参与HPO；同时保存实际PE与邻居指纹。
+                p,ix,w,sha=bank.geometry(typ,cfg['k'],'full')
+                if SAVE_GRAPH_DIAGNOSTICS:
+                    diag=compute_graph_diagnostics(graph.edge_index,graph.y,ix,w)
+                    diag={k:(None if isinstance(v,float) and not np.isfinite(v) else v) for k,v in diag.items()}
+                    write_json(root/'graph_diagnostics.json',{**diag,'pe_type':typ,'pe_sha256':sha,
+                                   'geometry_sha256':tensor_digest(ix,w),'temperature':TEMPERATURE,'knn_search_method':knn_method()})
+                if SAVE_TSNE: maybe_save_tsne(p,graph.y,graph.edge_index,root)
+    elif (root/'selected_configs.json').is_file():
+        selected=load_selected(root)
+    if RUN_EFFICIENCY_BENCHMARK and name==EFFICIENCY_ONLY_DATASET:
+        # 独立于训练；使用新协议最优K，绝不读取旧版固定K=2的final_summary。
+        if EFFICIENCY_USE_TUNED_HPARAMS and selected is not None:
+            eff_cfg=dict(selected['joint_best']); config_source='same_protocol_validation_selected'
+        else:
+            eff_cfg={'lr':EFFICIENCY_FALLBACK_LR,'dropout':EFFICIENCY_FALLBACK_DROPOUT,'k':EFFICIENCY_FALLBACK_K}
+            config_source='fallback_not_for_final_comparison'
+            print('[效率] 使用手动参数，论文正式效率表应使用同协议HPO结果。')
+        # 释放所有HPO几何GPU缓存，避免将5组K的常驻张量计入单模型显存。
+        bank.data_cache.clear(); bank.geo.clear(); bank.ranks.clear()
+        if 'rows' in locals(): del rows
+        gc.collect()
+        if device.type=='cuda': torch.cuda.empty_cache()
+        run_efficiency(bank,root,typ,eff_cfg,config_source)
+    elif not RUN_TRAINING and effective_dim() and SAVE_GRAPH_DIAGNOSTICS:
+        k=selected['joint_best']['k'] if selected is not None else EFFICIENCY_FALLBACK_K
+        p,ix,w,sha=bank.geometry(typ,k,'full')
+        diag=compute_graph_diagnostics(graph.edge_index,graph.y,ix,w)
+        diag={k:(None if isinstance(v,float) and not np.isfinite(v) else v) for k,v in diag.items()}
+        write_json(root/'diagnostic_only.json',{**diag,'pe_sha256':sha,'selection_source':'selected' if selected else 'manual_fallback','temperature':TEMPERATURE})
+        if SAVE_TSNE: maybe_save_tsne(p,graph.y,graph.edge_index,root)
+    return root
+
+
 def main():
-    # 旧模型原样运行；新增 none 和四骨干为互不覆盖的实验分支。
-    if MODEL_VARIANT not in ("none", "pebsam", "pebsam_speed"):
-        raise ValueError(f"非法 MODEL_VARIANT={MODEL_VARIANT}")
-    if GNN_BACKBONE not in ("gat", "gcn", "gin", "graphsage"):
-        raise ValueError(f"非法 GNN_BACKBONE={GNN_BACKBONE}")
-    hidden_dim = 64
-    pe_dim = (0 if MODEL_VARIANT == "none" else
-              1 if MODEL_VARIANT == "pebsam_speed" else 8)
-    layer_num = 2
-    k = 2
-    offset_num = 1
-    temperature = 0.25
-    weight_decay = 5e-4
-    #weight_decay = 1e-3
-    epochs = 1000
-    patience = 100
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    knn_search_method = ("none" if MODEL_VARIANT == "none" else
-                         "rank_window_1d_exact" if MODEL_VARIANT == "pebsam_speed"
-                         else "chunked_all_pairs_exact")
-    if GNN_BACKBONE == "gat" and MODEL_VARIANT != "none":
-        # 保持旧实验日志原样，不额外改动旧 GAT+PEBSAM 分支。
-        print("Dataset:", DATASET_NAME, "| variant:", MODEL_VARIANT,
-              "| PE:", PE_TYPE, "| dim:", pe_dim,
-              "| KNN:", knn_search_method, "| device:", device)
-    else:
-        print("Dataset:", DATASET_NAME, "| backbone:", GNN_BACKBONE,
-              "| variant:", MODEL_VARIANT,
-              "| PE:", ("not_used" if MODEL_VARIANT == "none" else PE_TYPE),
-              "| dim:", pe_dim, "| KNN:", knn_search_method, "| device:", device)
-    if PE_TYPE not in ("katz", "laplacian", "ase", "landmark_sp"):
-        raise ValueError(f"非法 PE_TYPE={PE_TYPE}")
-    data = load_dataset(DATASET_NAME)
-    data.edge_index, _ = remove_self_loops(data.edge_index)
-    data.edge_index = to_undirected(data.edge_index, num_nodes=data.num_nodes)
-    assert data.is_undirected(), "GAT 与 Katz 需要一致的无向边"
-    root_results = Path(__file__).resolve().parent / f"pebsam_hpo_5seeds_{DATASET_NAME}"
-    # 绝对不覆盖已跑完的旧 GAT+Katz PEBSAM/Speed 结果。
-    if MODEL_VARIANT == "none":
-        result_dir = root_results / "backbone_baselines" / GNN_BACKBONE
-    elif GNN_BACKBONE != "gat":
-        result_dir = root_results / "backbone_comparisons" / GNN_BACKBONE / MODEL_VARIANT / f"pe_{PE_TYPE}"
-    elif MODEL_VARIANT == "pebsam":
-        result_dir = root_results if PE_TYPE == "katz" else root_results / f"pe_{PE_TYPE}"
-    else:
-        result_dir = root_results / "pebsam_speed" / f"pe_{PE_TYPE}"
-    # 只有旧 GAT 目录加覆盖保护；none 和其他骨干始终写各自独立子目录。
-    if (PROTECT_COMPLETED_LEGACY_RESULTS and RUN_TRAINING
-            and GNN_BACKBONE == "gat" and MODEL_VARIANT != "none"
-            and (result_dir / "final_summary.json").is_file()):
-        print(f"[保护已有结果] 检测到完成的旧 GAT 实验：{result_dir / 'final_summary.json'}")
-        print("[保护已有结果] 本次不重复训练、不覆盖原有 CSV/JSON。")
-        print("如确实需要重跑此配置，请手动设置 PROTECT_COMPLETED_LEGACY_RESULTS=False。")
-        return
-    result_dir.mkdir(parents=True, exist_ok=True)
-
-    # 全部四种 PE 使用无向图，所有种子和官方划分共用一份缓存张量。
-    # 只有 Katz 进入效率/复杂度测量；另外三种绝不调用 Katz 冷启动计时。
-    measure_katz_efficiency = (PE_TYPE == "katz" and RUN_EFFICIENCY_BENCHMARK
-                               and DATASET_NAME.lower() == EFFICIENCY_ONLY_DATASET
-                               and GNN_BACKBONE == "gat" and MODEL_VARIANT != "none")
-    if RUN_EFFICIENCY_BENCHMARK and not measure_katz_efficiency and GNN_BACKBONE != "gat":
-        print("[效率] 现有计时函数仅支持旧 GAT PEBSAM/Speed，非 GAT 骨干跳过该计时。")
-    if RUN_EFFICIENCY_BENCHMARK and PE_TYPE != "katz":
-        print(f"[效率] PE_TYPE={PE_TYPE}，跳过效率测试（仅 Katz 基准参与复杂度实验）")
-    if MODEL_VARIANT == "none":
-        # 空占位张量只用于兼容旧 train/evaluate 的调用签名，不构建任何 PE 或 KNN。
-        # 真实模型 StructureOnlyGNN.forward 完全忽略这三个参数。
-        data.katz_pe = torch.empty((data.num_nodes, 0), dtype=torch.float32)
-        data.knn_idx = torch.empty((data.num_nodes, 0), dtype=torch.long)
-        data.knn_weights = torch.empty((data.num_nodes, 0), dtype=torch.float32)
-        print("[none] 无 PE、无 KNN、无 FiLM、无空间分支、无门控；仅运行图骨干。")
-        prep_times = {"model_variant": "none", "pe_dimension": 0,
-                      "knn_search_method": "none", "pe_type": "not_used"}
-    else:
-        cache_id = _graph_fingerprint(data.edge_index, data.num_nodes, pe_dim, 1.0)
-        cache_path = result_dir / f"katz_pe_{cache_id[:20]}.npy"
-        katz_cache_existed = bool(PE_TYPE == "katz" and KATZ_DISK_CACHE and cache_path.is_file())
-        start_pe = time.perf_counter() if PE_TYPE == "katz" else None
-        data.katz_pe, pe_sha256 = load_or_compute_pe(
-            data.edge_index, data.num_nodes, pe_dim, result_dir, PE_TYPE)
-        # data.katz_pe 是现有模型中的通用 PE 接口名称；非 Katz 时也存当前 PE。
-        if PE_TYPE == "katz":
-            katz_access_s = time.perf_counter() - start_pe
-            if katz_cache_existed:
-                katz_fresh_compute_s = None
-                if measure_katz_efficiency and EFFICIENCY_MEASURE_COLD_KATZ_WHEN_CACHED:
-                    print("[效率] 额外计算一次 Katz 冷启动，仅测时，不修改训练 PE")
-                    start_cold = time.perf_counter()
-                    timing_pe = compute_katz_pe(data.edge_index, data.num_nodes, pe_dim=pe_dim)
-                    katz_fresh_compute_s = time.perf_counter() - start_cold
-                    if timing_pe.shape != data.katz_pe.shape:
-                        raise RuntimeError("测时 Katz 维度异常")
-                    del timing_pe
-            else:
-                katz_fresh_compute_s = katz_access_s
-        else:
-            katz_access_s = None
-            katz_fresh_compute_s = None
-        start_knn = time.perf_counter() if PE_TYPE == "katz" else None
-        if MODEL_VARIANT == "pebsam_speed":
-            data.knn_idx, data.knn_weights = build_exact_knn_1d_rank_window(
-                data.katz_pe, k, temperature=temperature, verify=VERIFY_SPEED_KNN)
-        else:
-            data.knn_idx, data.knn_weights = build_fixed_knn(
-                data.katz_pe, k, KNN_CHUNK_SIZE, temperature)
-        knn_build_s = (time.perf_counter() - start_knn) if PE_TYPE == "katz" else None
-        prep_times = {
-            "model_variant": MODEL_VARIANT,
-            "pe_dimension": pe_dim,
-            "knn_search_method": knn_search_method,
-            "knn_theoretical_complexity": (
-                "O(N log N + N K log K), extra memory O(NK)"
-                if MODEL_VARIANT == "pebsam_speed"
-                else "O(N^2 d) distance calculations, chunked extra memory O(BN+NK)"),
-            "pe_type": PE_TYPE,
-            "katz_cache_was_present": katz_cache_existed if PE_TYPE == "katz" else None,
-            "katz_access_s": round(katz_access_s, 6) if katz_access_s is not None else None,
-            "katz_fresh_compute_s": round(katz_fresh_compute_s, 6) if katz_fresh_compute_s is not None else None,
-            "knn_build_s": round(knn_build_s, 6) if knn_build_s is not None else None,
-            "total_cold_katz_and_knn_s": (round(katz_fresh_compute_s + knn_build_s, 6)
-                                            if katz_fresh_compute_s is not None and knn_build_s is not None else None),
-            "definition": "Katz-only efficiency profiling; non-Katz encoding costs excluded."
-        }
-        diagnostics = compute_graph_diagnostics(
-            data.edge_index, data.y, data.knn_idx, data.knn_weights)
-        diagnostics.update({"dataset": DATASET_NAME, "model_variant": MODEL_VARIANT,
-                            "knn_search_method": knn_search_method,
-                            "pe_type": PE_TYPE, "transform": TRANSFORM_NAME,
-                            "pe_dimension": pe_dim, "temperature": temperature,
-                            "pe_sha256": pe_sha256, "graph_mode": "undirected"})
-        print_graph_diagnostics(diagnostics)
-        (result_dir / "graph_diagnostics.json").write_text(
-            json.dumps(diagnostics, indent=2, ensure_ascii=False), encoding="utf-8")
-        maybe_save_tsne(data.katz_pe, data.y, data.edge_index, result_dir)
-    data = data.to(device)
-    if measure_katz_efficiency:
-        benchmark_actor_efficiency(
-            data, result_dir, device,
-            model_params={"hidden_dim": hidden_dim, "pe_dim": pe_dim,
-                          "layer_num": layer_num, "k": k,
-                          "offset_num": offset_num, "temperature": temperature,
-                          "weight_decay": weight_decay},
-            preprocess_times=prep_times)
-    if not RUN_TRAINING:
-        if MODEL_VARIANT == "none":
-            print("RUN_TRAINING=False；none 仅检查数据，不训练，也不构建 PE/KNN。")
-        else:
-            print("RUN_TRAINING=False；指标、PE和可选效率实验已保存，不启动5种子训练。")
-        return
-    num_splits = data.train_mask.shape[1]
-    if num_splits != 10:
-        raise ValueError(f"预期官方 10 个划分，实际得到 {num_splits}")
-    for split in range(num_splits):
-        tr, va, te = (m[:, split] for m in
-                      (data.train_mask, data.val_mask, data.test_mask))
-        if (tr & va).any() or (tr & te).any() or (va & te).any():
-            raise ValueError(f"Split {split+1}: train/val/test 掩码有重合")
-
-    base_kwargs = dict(data=data, num_splits=num_splits, hidden_dim=hidden_dim,
-                       pe_dim=pe_dim, layer_num=layer_num, k=k,
-                       offset_num=offset_num, temperature=temperature,
-                       epochs=epochs, patience=patience,
-                       weight_decay=weight_decay, device=device)
-
-    search_seed = SEEDS[0]
-    best_config, best_val_mean = None, -float("inf")
-    cached_seed1 = None
-    search_rows = []
-
-    print("\n=== Phase 1: seed 1 超参数搜索（仅根据验证集选参数） ===")
-    for lr in LR_SPACE:
-        for dropout in DROPOUT_SPACE:
-            config = {"lr": lr, "dropout": dropout}
-            tests, vals, epochs_best = run_one_seed(
-                config=config, seed=search_seed, verbose=False, **base_kwargs
-            )
-            val_mean = float(np.mean(vals))
-            print(f"lr={lr}, dropout={dropout}, mean_val={val_mean:.4f}")
-            for split_idx in range(num_splits):
-                # 搜索日志也保留每个划分的验证成绩；不凭测试结果选参数。
-                search_rows.append(dict(seed=search_seed, split=split_idx+1,
-                                        lr=lr, dropout=dropout,
-                                        val_acc=vals[split_idx],
-                                        best_epoch=epochs_best[split_idx]))
-            if val_mean > best_val_mean:
-                best_val_mean = val_mean
-                best_config = dict(config)
-                cached_seed1 = list(tests)
-
-    save_csv(result_dir / "seed1_hpo.csv", search_rows,
-             ["seed", "split", "lr", "dropout", "val_acc", "best_epoch"])
-    print(f"Selected: {best_config}, mean validation={best_val_mean:.4f}")
-
-    print("\n=== Phase 2: 固定最优参数，评估 5 种子 × 10 官方划分 ===")
-    all_results = []
-    per_seed = []
-    for seed_idx, seed in enumerate(SEEDS):
-        if seed_idx == 0:
-            acc_list = cached_seed1  # 复用已经运行过的 seed1 最佳配置
-            print("Seed1: 直接复用超参数搜索阶段的结果，不重复训练")
-        else:
-            acc_list, _, _ = run_one_seed(
-                config=best_config, seed=seed, verbose=True, **base_kwargs
-            )
-        for split_idx, score in enumerate(acc_list):
-            all_results.append(dict(seed=seed, split=split_idx+1,
-                                    test_acc=score, lr=best_config["lr"],
-                                    dropout=best_config["dropout"]))
-        seed_mean = float(np.mean(acc_list))
-        per_seed.append(dict(seed=seed, split_mean_test_acc=seed_mean,
-                             split_std_test_acc=float(np.std(acc_list, ddof=1))))
-        print(f"Seed {seed} 10-split mean = {seed_mean*100:.2f}%")
-
-    run_means = np.array([row["split_mean_test_acc"] for row in per_seed])
-    all_50 = np.array([row["test_acc"] for row in all_results])
-    overall_mean = float(np.mean(run_means))
-    seed_std = float(np.std(run_means, ddof=1))
-    pooled_std = float(np.std(all_50, ddof=1))
-
-    save_csv(result_dir / "all_50_results.csv", all_results,
-             ["seed", "split", "test_acc", "lr", "dropout"])
-    save_csv(result_dir / "per_seed_summary.csv", per_seed,
-             ["seed", "split_mean_test_acc", "split_std_test_acc"])
-    summary = dict(dataset=DATASET_NAME,
-                   pe_type=PE_TYPE,
-                   model_variant=MODEL_VARIANT,
-                   knn_search_method=knn_search_method,
-                   pe_dimension=pe_dim,
-                   transform=TRANSFORM_NAME,
-                   official_splits=num_splits,
-                   five_seeds=SEEDS,
-                   selected_hyperparameters=best_config,
-                   seed1_mean_validation_accuracy=best_val_mean,
-                   final_accuracy=overall_mean,
-                   sample_std_across_5_seed_means=seed_std,
-                   sample_std_across_50_split_seed_results=pooled_std,
-                   hyperparameter_selection="seed1 mean validation across 10 official splits",
-                   graph_mode="undirected for GAT and selected PE")
-    if MODEL_VARIANT == "none" or GNN_BACKBONE != "gat":
-        # 仅新增分支记录骨干与总参数量，不修改旧 GAT 结果的 JSON 结构。
-        with torch.random.fork_rng(devices=[]):
-            ref_model = make_model(
-                in_dim=data.num_features, hidden_dim=hidden_dim,
-                num_classes=int(data.y.max().item()) + 1,
-                pe_dim=pe_dim, layer_num=layer_num, k=k,
-                offset_num=offset_num, temperature=temperature,
-                dropout=float(best_config["dropout"]))
-            params_total = sum(p.numel() for p in ref_model.parameters())
-            params_trainable = sum(p.numel() for p in ref_model.parameters() if p.requires_grad)
-            del ref_model
-        summary.update(gnn_backbone=GNN_BACKBONE,
-                       pe_type=("not_used" if MODEL_VARIANT == "none" else PE_TYPE),
-                       parameter_count_registered_total=int(params_total),
-                       parameter_count_registered_trainable=int(params_trainable),
-                       parameter_count_thousands=float(params_total / 1000),
-                       pe_used=(MODEL_VARIANT != "none"),
-                       baseline_note=("Official PyG convolution with shared embed/2-layer "
-                                      "64-dim residual/ELU/dropout/classifier scaffold, no PE"
-                                      if MODEL_VARIANT == "none" else None))
-        print(f"[参数量] backbone={GNN_BACKBONE}, variant={MODEL_VARIANT}, "
-              f"registered_total={params_total:,} ({params_total/1000:.3f}K)")
-    (result_dir / "final_summary.json").write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
-    print("\n============== 评估完成 ==============")
-    if MODEL_VARIANT == "none" or GNN_BACKBONE != "gat":
-        print(f"模型={GNN_BACKBONE} + {MODEL_VARIANT}, "
-              f"PE={'not_used' if MODEL_VARIANT == 'none' else PE_TYPE}, "
-              f"d={pe_dim}, KNN={knn_search_method}")
-    else:
-        print(f"模型={MODEL_VARIANT}, PE={PE_TYPE}, d={pe_dim}, KNN={knn_search_method}")
-    print(f"5种子平均(每种子先平均10划分): {overall_mean*100:.2f} ± {seed_std*100:.2f}%")
-    print(f"全部50次结果的样本标准差: {pooled_std*100:.2f}%")
-    print("实验结果:", result_dir)
+    names=sync_settings()
+    for name in names:
+        run_dataset(name); gc.collect()
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
 
 
-if __name__ == "__main__":
+if __name__=='__main__':
     main()

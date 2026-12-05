@@ -20,8 +20,10 @@ that led to PEBSAM is reported in the paper, and the code here starts from the o
 
 Everything needed to reproduce the reported numbers is in one self-contained script: four
 backbones (GCN / GAT / GIN / GraphSAGE), four PE types (Katz / Laplacian / ASE / landmark shortest
-path), the backbone-only control, the ten official splits, the five seeds, the
-seed-1 hyper-parameter search, the neighbourhood diagnostics, and the Actor efficiency benchmark.
+path), the backbone-only control, the ten official splits, the five seeds, a seed-1 joint search over
+learning rate, dropout and K, the neighbourhood diagnostics, and the Actor efficiency benchmark.
+The ablation experiments of the development scripts (K sensitivity, PE replacement, component
+removal, random-neighbour retrieval) are **not** included in this release.
 
 ## Requirements
 
@@ -71,13 +73,15 @@ All switches live in the configuration block at the top of `pebsam.py`:
 ```python
 DATASET_NAME = "cora"          # actor, cora, citeseer, pubmed, texas, wisconsin,
                                # cornell, chameleon_filtered, squirrel_filtered
+DATASETS = []                  # non-empty: run these datasets instead,
+                               # e.g. ["actor", "cora", "citeseer"]
 PE_TYPE = "katz"               # katz / laplacian / ase / landmark_sp
 MODEL_VARIANT = "pebsam"       # none / pebsam / pebsam_speed
 GNN_BACKBONE = "gat"           # gat / gcn / gin / graphsage
 RUN_TRAINING = True
 ```
 
-The shipped values are the GAT + PEBSAM configuration on Cora; change the four variables to
+The shipped values are the GAT + PEBSAM configuration on Cora; change these variables to
 reproduce any other cell of the tables (for example `MODEL_VARIANT="pebsam_speed"`, or
 `GNN_BACKBONE="gin"`). Then simply:
 
@@ -87,43 +91,56 @@ python pebsam.py
 
 The program downloads the required dataset into `./data` (the two filtered datasets cannot be
 downloaded and must be placed manually, see [Datasets](#datasets)), computes (and caches) the
-position encoding, builds the fixed KNN graph once, and then runs:
+position encoding, builds the KNN graph once for all K, and then runs:
 
-1. Seed-1 grid search over learning rate `{0.001, 0.005, 0.01}` and dropout `{0.3, 0.5, 0.7}`.
-   Every combination is evaluated on all ten splits and the one with the highest **mean validation**
-   accuracy is selected — the test set is never used for model or hyper-parameter selection.
-2. Five seeds × ten official splits with the frozen hyper-parameters; for every seed the test
+1. **Seed-1 joint search** over learning rate `{0.001, 0.005, 0.01, 0.02, 0.05}`, dropout
+   `{0.1, 0.3, 0.5, 0.7}` and `K ∈ {2, 4, 8, 12, 16}` — 100 candidates for PEBSAM/PEBSAM-Speed
+   (20 for `none`, which has no K). Every candidate is evaluated on all ten splits with seed 1 and
+   the candidate with the highest **mean validation accuracy** is frozen; the test set is never used
+   for model or hyper-parameter selection, and ties are broken by grid order.
+2. **Five seeds × ten official splits** with the frozen configuration; for every seed the test
    accuracy is averaged over the ten splits, and the reported number is the mean ± sample standard
    deviation of those five averages.
+
+Training uses Adam, a cosine schedule to `min(1e-4, lr·0.1)`, gradient clipping at 0.5 and
+**strict early stopping**: only a validation accuracy strictly better than the best so far resets
+the patience counter (a tie counts against it), and the first best-validation checkpoint is restored
+before the single test evaluation.
 
 Useful switches:
 
 | Switch | Effect |
 | --- | --- |
-| `RUN_TRAINING = False` | only compute the graph diagnostics / optional efficiency benchmark, no training |
-| `RUN_EFFICIENCY_BENCHMARK = True` | time full-graph training steps and inference on Actor (Katz only) |
+| `HPO_ENABLED = False` | reuse the frozen configuration already stored in the run directory |
+| `HPO_RUN_FINAL_FIVE_SEEDS = False` | run the search only, skip the 5-seed test evaluation |
+| `HPO_RESUME = True` | reuse cached per-split results (content-addressed JSON) |
+| `RUN_TRAINING = False` | skip training; only build PE/KNN and write the diagnostics |
+| `RUN_EFFICIENCY_BENCHMARK = True` | time full-graph training steps and inference on Actor (GAT + Katz only) |
 | `SAVE_TSNE = True` | save a t-SNE plot of the current position encoding |
-| `PROTECT_COMPLETED_LEGACY_RESULTS = False` | allow overwriting a finished result directory |
+| `SAVE_GRAPH_DIAGNOSTICS = False` | skip the homophily / overlap diagnostics |
 | `FORCE_GEOM_GCN_WEBKB_SPLITS = True` | always use the Geom-GCN NPZ splits for Texas/Wisconsin/Cornell |
-| `VERIFY_SPEED_KNN = False` | skip the brute-force check of the rank-window KNN (not recommended) |
+| `VERIFY_SPEED_KNN = False` | skip the brute-force check of the 1-D rank-window KNN |
 
 ## Configuration
 
-Defaults in `main()` of `pebsam.py` (identical for every variant and backbone unless stated):
+Defaults in the configuration block of `pebsam.py` (identical for every variant and backbone
+unless stated):
 
 | Parameter | Default | Description |
 |---|---|---|
 | `hidden_dim` | 64 | Hidden dimension |
 | `pe_dim` | 8 (`pebsam`) / 1 (`pebsam_speed`) / 0 (`none`) | Position-encoding dimension |
 | `layer_num` | 2 | Number of layers |
-| `k` | 2 | Number of spatial Top-K neighbours |
+| `k` | searched in `[2, 4, 8, 12, 16]` | Number of spatial Top-K neighbours (joint with lr/dropout) |
 | `offset_num` | 1 | Number of repeated spatial queries |
 | `temperature` | 0.25 | Temperature of the distance-based softmax |
 | `weight_decay` | 5e-4 | Weight decay |
-| `epochs` / `patience` | 1000 / 100 | Maximum epochs / early-stopping patience |
-| `gradient clip` | 0.5 | Maximum gradient norm |
-| `LR_SPACE` | `[0.001, 0.005, 0.01]` | Learning-rate grid for the seed-1 search |
-| `DROPOUT_SPACE` | `[0.3, 0.5, 0.7]` | Dropout grid for the seed-1 search |
+| `epochs` / `patience` | 1000 / 100 | Maximum epochs / early-stopping patience (strict improvement) |
+| gradient clip | 0.5 | Maximum gradient norm |
+| optimizer / schedule | Adam / cosine | `eta_min = min(1e-4, lr·0.1)`, `T_max = epochs` |
+| `LR_SPACE` | `[0.001, 0.005, 0.01, 0.02, 0.05]` | Learning-rate grid for the seed-1 search |
+| `DROPOUT_SPACE` | `[0.1, 0.3, 0.5, 0.7]` | Dropout grid for the seed-1 search |
+| `K_SPACE` | `[2, 4, 8, 12, 16]` | K grid for the seed-1 search (`none` skips it) |
 | `SEEDS` | `[12346, 12347, 12348, 12349, 12350]` | Evaluation seeds |
 
 ## Datasets
@@ -162,57 +179,77 @@ Datasets are cached under `./data` and are **not** committed.
 
 ## Outputs
 
-Results are written next to the script, one directory per configuration
-(`pebsam_hpo_5seeds_<dataset>/`, with `pebsam_speed/pe_<type>/`,
-`backbone_comparisons/<backbone>/<variant>/pe_<type>/` or `backbone_baselines/<backbone>/`
-for the non-default variants):
+Each configuration writes to its own run directory under `OUTPUT_FOLDER`
+(`backbone_speed_aligned_fixed025_v2_strict/` by default):
 
 ```text
-pebsam_hpo_5seeds_<dataset>/
-├── seed1_hpo.csv               # seed-1 grid search, validation only
+backbone_speed_aligned_fixed025_v2_strict/<dataset>/<backbone>/<variant>/pe_<type>/run_<hash>/
+├── protocol.json               # protocol, code/graph/PE fingerprints, library versions, device
+├── validation_splits/          # per-(config, seed, split) validation cache
+├── formal_splits/              # per-(config, seed, split) test cache
+├── hpo_summary.csv             # mean validation accuracy per candidate
+├── hpo_splits.csv              # per-split validation detail
+├── selected_configs.json       # frozen joint-best (lr, dropout, K)
 ├── all_50_results.csv          # 5 seeds × 10 splits test accuracy
 ├── per_seed_summary.csv
-├── final_summary.json          # selected hyper-parameters, mean ± std, input fingerprints
+├── full_summary.csv
+├── final_summary.json          # selected config, mean ± std, parameter count, fingerprints
 ├── graph_diagnostics.json      # KNN label homophily, overlap ratio, node homophily
-├── katz_pe_<hash>.npy          # PE cache, shared by all seeds
-├── efficiency_actor.json       # only for Actor with RUN_EFFICIENCY_BENCHMARK = True
-└── efficiency_actor_table.csv
+└── efficiency/…                # only for Actor with RUN_EFFICIENCY_BENCHMARK = True
 ```
+
+The `<hash>` in `run_<hash>` is derived from the protocol, so changing any protocol field creates a
+new directory instead of overwriting old results. Position encodings live one level higher, in
+`OUTPUT_FOLDER/<dataset>/pe_cache/<hash>/`, and are shared by every backbone/variant of that dataset.
+Per-split results are cached as content-addressed JSON; with `HPO_RESUME = True` a rerun continues
+from the cache, and deleting the run directory forces a clean recomputation.
 
 ## Method Overview
 
 | Variant | Position encoding | Spatial KNN | Notes |
 | --- | --- | --- | --- |
-| `pebsam` | 8-D multi-scale Katz | chunked exact all-pairs | `O(N²d)` distance work, chunked memory |
-| `pebsam_speed` | 1-D Katz (largest diffusion scale of the 8-D PE) | deterministic rank-window, exact | `O(N log N + NK log K)` time, `O(NK)` extra memory; neighbour distances verified against brute force on sampled nodes |
-| `none` | — | — | backbone-only control inside the *same* PEBSAM scaffold: identical input projection, two 64-dim layers, residual + ELU, dropout, classifier, but no PE, no KNN and no gate |
+| `pebsam` | 8-D multi-scale Katz | FP64 exact top-K, chunked (`B = 128`), node-ID tie-break | `O(N²d)` distance work; the ranking is computed once for `max(K)` so every K uses a nested prefix |
+| `pebsam_speed` | 1-D Katz (largest diffusion scale of the 8-D PE) | FP64 grouped rank-window, node-ID tie-break | equal PE values are grouped, so each group only needs `K+1` in-group and `K` per side; `O(N log N + NK log K)`, verified against brute force on sampled nodes |
+| `none` | — | — | backbone-only control inside the *same* PEBSAM scaffold: identical input projection, two 64-dim layers, residual + ELU, dropout, classifier, but `pe_dim = 0`, no KNN and no gate |
 
-The position encodings are computed once from the graph alone (labels never take part), cached by an
-edge-order-invariant graph fingerprint with a format version tag, and reused bit-identically by every
-seed and split. The spatial branch aggregates neighbour features with feature attention and
-aggregates neighbour PEs with distance-based weights; FiLM uses the aggregated PE to modulate the
-spatial features; an adaptive gate fuses the structural and spatial representations, followed by a
-residual connection and ELU.
+The position encodings are computed once from the graph alone (labels never take part), cached by a
+graph fingerprint plus a format version tag, and reused bit-identically by every seed and split. The
+spatial branch aggregates neighbour features with feature attention and aggregates neighbour PEs
+with distance-based weights; FiLM uses the aggregated PE to modulate the spatial features; an
+adaptive gate fuses the structural and spatial representations, followed by a residual connection
+and ELU.
 
 ## What Changed in This Release
 
-The single-file `pebsam.py` is not a cosmetic merge of the old modules: the positional-encoding
-computation and the evaluation protocol were rewritten.
+`pebsam.py` now contains the revised **main-experiment** pipeline. Compared with the previous
+single-file release it:
 
-| Area | Original modular release (`legacy/`) | Current `pebsam.py` |
+- searches `K` jointly with learning rate and dropout (5 × 4 × 5 = 100 candidates on seed-1 mean
+  validation accuracy) instead of fixing `K = 2`;
+- retrieves neighbours in FP64 with node-ID tie-breaking: `precise_ranked_knn` (chunked direct top-K,
+  prefix-nested for every K) for PEBSAM, a grouped FP64 rank-window for PEBSAM-Speed;
+- applies **strict** early stopping — a tie counts against the patience counter, and the first
+  best-validation checkpoint is kept;
+- caches every per-split run as content-addressed JSON, so the search and the formal evaluation can be
+  resumed independently;
+- ships the main accuracy experiment only: the ablation experiments of the development scripts
+  (K sensitivity, PE replacement, component removal, random-neighbour retrieval) are not included.
+
+Compared with the v1.0.0 modular release kept in [`legacy/`](legacy):
+
+| Area | v1.0.0 modular release (`legacy/`) | Current `pebsam.py` |
 | --- | --- | --- |
-| Katz PE | `Katz_PE.py`: adjacency taken as given (no self-loop removal / symmetrisation, no dedup or binarisation), `eigs` without a fixed start vector, one `linspace(0.1, 0.9)·α_max` scale grid — for `pe_dim = 1` this yields the weakest scale `0.1·α_max` | removes self-loops, forces undirected, `sum_duplicates()` + binarises + sorts, `eigsh(..., v0=ones)` for a deterministic `λ_max`, and `pe_dim = 1` uses `0.9·α_max` (same scale as the last column of the 8-D PE) |
-| Katz caching | recomputed on every run | disk cache keyed by an edge-order-invariant graph fingerprint (`katz-v3-speed-d1-alpha90`), so all seeds and reruns share one bit-identical PE; SHA-256 printed |
-| Laplacian PE | PyG `AddLaplacianEigenvectorPE` on the whole graph (returns mostly null modes when the graph has many components, e.g. Actor) | per-connected-component eigendecomposition, null modes dropped per component, positive modes globally sorted, sign-canonicalised, standardised |
-| Other encodings | Katz, Laplacian | adds ASE and landmark shortest path (`ase`, `landmark_sp`) on the same undirected binary adjacency |
-| Speed KNN | `top_1d_sorted.py` inside the layer, at every forward pass, candidates include the node itself | precomputed once: deterministic rank-window over the 1-D PE, `2K` candidates excluding self, verified against brute force on sampled nodes |
-| Protocol | fixed `lr`, `dropout`; 10 runs with different seeds on one split | 10 official splits × 5 seeds; seed-1 grid search on **validation** only; cosine schedule; best-validation checkpoint restored before the single test evaluation |
-| Backbones | separate `标准*.py` scripts | `GAT/GCN/GIN/GraphSAGE` switchable in the same pipeline, plus the `none` control |
+| Katz PE | adjacency taken as given (no self-loop removal / symmetrisation, no dedup or binarisation), `eigs` without a fixed start vector, `pe_dim = 1` uses the weakest scale `0.1·α_max` | removes self-loops, forces undirected, `sum_duplicates()` + binarises + sorts, `eigsh(..., v0=ones)`, and `pe_dim = 1` uses `0.9·α_max` |
+| Laplacian PE | PyG `AddLaplacianEigenvectorPE` on the whole graph (mostly null modes when the graph has many components, e.g. Actor) | per-connected-component eigendecomposition, null modes dropped per component, positive modes globally sorted, sign-canonicalised, standardised |
+| Other encodings | Katz, Laplacian | adds ASE and landmark shortest path (`ase`, `landmark_sp`) |
+| Speed KNN | `top_1d_sorted.py` called at every forward pass, candidates include the node itself | precomputed once, FP64 grouped rank-window excluding self, verified against brute force |
+| Protocol | fixed lr/dropout, 10 runs on one split | 5 × 4 × 5 joint HPO on seed-1 validation, 5 seeds × 10 official splits, strict early stopping |
+| Backbones | separate `标准*.py` scripts | `GAT/GCN/GIN/GraphSAGE` switchable, plus the `none` control |
 | Defaults | `offset_num = 8`, `temperature = 0.5` | `offset_num = 1`, `temperature = 0.25` |
-| Diagnostics | — | KNN label homophily, overlap ratio, node homophily, optional t-SNE, Actor efficiency benchmark |
+| Diagnostics | — | homophily / overlap / isolated nodes, optional t-SNE, Actor efficiency benchmark |
 
-If you need the numerical behaviour of the original release, use [`legacy/`](legacy); its files are
-kept byte-identical to the first upload.
+The `v1.0.0` tag and its Zenodo record keep the original modular code; the files under
+[`legacy/`](legacy) are byte-identical to that upload.
 
 ## Legacy Modular Release
 
@@ -232,8 +269,10 @@ Run them with, for example, `python legacy/Katz_PE_GAT+.py`. They keep the older
 
 ## Notes
 
+- The repository ships the main accuracy experiment only; the ablation scripts are not included.
 - The dataset is downloaded on the first run, which requires an internet connection.
 - Katz positional encoding solves sparse linear systems and can be slow for large graphs; the result is cached under the result directory.
+- Per-split runs are cached; deleting a run directory forces a clean recomputation.
 - `os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"` is set at the start of the code to resolve OpenMP library conflicts on Windows; it is harmless elsewhere.
 - If no GPU is available, the program falls back to the CPU, though training is significantly slower.
 
