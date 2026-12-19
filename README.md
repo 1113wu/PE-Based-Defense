@@ -1,4 +1,4 @@
-# From Deformable Sampling to Positional Encoding-Based Spatial Aggregation in Graph Neural Networks
+# From deformable sampling to positional encoding-based spatial aggregation in graph neural networks
 
 > Graph Neural Networks mainly aggregate information from local neighbours, which limits their
 > ability to capture useful non-local dependencies, especially on heterophilous graphs. This work
@@ -248,7 +248,7 @@ Compared with the v1.0.0 modular release kept in [`legacy/`](legacy):
 | Defaults | `offset_num = 8`, `temperature = 0.5` | `offset_num = 1`, `temperature = 0.25` |
 | Diagnostics | — | homophily / overlap / isolated nodes, optional t-SNE, Actor efficiency benchmark |
 
-The `v1.0.0` tag and its Zenodo record keep the original modular code; the files under
+The `v1.0.0` tag and its Zenodo record (version DOI: 10.5281/zenodo.22765921) keep the original modular code; the files under
 [`legacy/`](legacy) are byte-identical to that upload.
 
 ## Legacy Modular Release
@@ -278,11 +278,12 @@ Run them with, for example, `python legacy/Katz_PE_GAT+.py`. They keep the older
 
 ## Paper
 
-*From Deformable Sampling to Positional Encoding-Based Spatial Aggregation in Graph Neural Networks*
+*From deformable sampling to positional encoding-based spatial aggregation in graph neural networks*
 
 - Jinhua Wu, Xinliang Zhang (Henan Polytechnic University)
-- arXiv: [https://arxiv.org/abs/2609.13712](https://arxiv.org/abs/2609.13712)
-- DOI: [paper link](https://doi.org/xx.xxxx/xxx)
+- *Neurocomputing*, Volume 716 (2027), Article 136000
+- DOI: [10.1016/j.neucom.2026.136000](https://doi.org/10.1016/j.neucom.2026.136000)
+- ScienceDirect: [https://www.sciencedirect.com/science/article/pii/S0925231226033989](https://www.sciencedirect.com/science/article/pii/S0925231226033989)
 
 ## Contributing
 
@@ -303,13 +304,14 @@ This project is licensed under the MIT License. See [LICENSE](LICENSE) for detai
 If you find our work useful in your research, please cite our paper:
 
 ```bibtex
-@article{wu2026deformablesampling,
-      title={From Deformable Sampling to Positional Encoding-Based Spatial Aggregation in Graph Neural Networks},
-      author={Wu, Jinhua and Zhang, Xinliang},
-      year={2026},
-      eprint={2609.13712},
-      archivePrefix={arXiv},
-      primaryClass={cs.AI},
-      url={https://arxiv.org/abs/2609.13712}
+@article{WU2027136000,
+  title   = {From deformable sampling to positional encoding-based spatial aggregation in graph neural networks},
+  author  = {Wu, Jinhua and Zhang, Xinliang},
+  journal = {Neurocomputing},
+  year    = {2027},
+  volume  = {716},
+  pages   = {136000},
+  doi     = {10.1016/j.neucom.2026.136000},
+  url     = {https://www.sciencedirect.com/science/article/pii/S0925231226033989}
 }
 ```
