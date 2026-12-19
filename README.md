@@ -10,6 +10,7 @@
 ![Python](https://img.shields.io/badge/Python-3.12%2B-blue)
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.8-red)
 ![License](https://img.shields.io/badge/License-MIT-green)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.22765920.svg)](https://doi.org/10.5281/zenodo.22765920)
 
 ## Introduction
 
@@ -313,5 +314,20 @@ If you find our work useful in your research, please cite our paper:
   pages   = {136000},
   doi     = {10.1016/j.neucom.2026.136000},
   url     = {https://www.sciencedirect.com/science/article/pii/S0925231226033989}
+}
+```
+
+If you use the archived code, please cite the software release as well:
+
+Software DOI: [10.5281/zenodo.22765920](https://doi.org/10.5281/zenodo.22765920) (latest version; v2.0.0 version DOI: [10.5281/zenodo.25408855](https://doi.org/10.5281/zenodo.25408855))
+
+```bibtex
+@software{wu2026pebsam,
+  title   = {From deformable sampling to positional encoding-based spatial aggregation in graph neural networks},
+  author  = {Wu, Jinhua and Zhang, Xinliang},
+  year    = {2026},
+  version = {v2.0.0},
+  doi     = {10.5281/zenodo.22765920},
+  url     = {https://doi.org/10.5281/zenodo.22765920}
 }
 ```
